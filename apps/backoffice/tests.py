@@ -1877,3 +1877,233 @@ class ExecutarCadastroIxcTests(TestCase):
         self.assertFalse(status)
         self.assertIn("500", mensagem)
         self.assertIsNone(id_ixc)
+
+
+def _xlsx_cadastro_cliente(linhas, linhas_sem_cliente_no_fim=0):
+    """Monta um .xlsx como o modelo baixado (cabecalho com '*') e, opcionalmente, linhas
+    sem cliente no fim (so com valor em outra coluna, como uma formula arrastada)."""
+    import openpyxl
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    workbook = openpyxl.Workbook()
+    worksheet = workbook.active
+    worksheet.append(["Razao_Social*", "CNPJ_CPF*", "CNPJ_CPF* ALEATORIO", "Confirmar_Cadastro*"])
+    for linha in linhas:
+        worksheet.append(linha)
+    for _ in range(linhas_sem_cliente_no_fim):
+        worksheet.append([None, None, "=RANDBETWEEN(1,9)", None])
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return SimpleUploadedFile("clientes.xlsx", buffer.getvalue())
+
+
+class LeituraPlanilhaCadastroClienteIXCTests(SimpleTestCase):
+    def test_ignora_linhas_sem_cliente_e_normaliza_cabecalho(self):
+        from apps.backoffice.services import ler_planilha_cadastro_clientes_ixc
+
+        arquivo = _xlsx_cadastro_cliente(
+            [["CLIENTE A", "11111111000111", "1", "SIM"], ["CLIENTE B", "22222222000122", "2", "SIM"]],
+            linhas_sem_cliente_no_fim=300,
+        )
+        df, resumo = ler_planilha_cadastro_clientes_ixc(arquivo)
+
+        self.assertEqual(list(df["Razao_Social"]), ["CLIENTE A", "CLIENTE B"])
+        self.assertIn("CNPJ_CPF", df.columns)
+        self.assertEqual(resumo, {"linhas_no_arquivo": 302, "linhas_com_cliente": 2})
+
+    def test_mantem_numero_da_linha_quando_ha_linha_vazia_no_meio(self):
+        from apps.backoffice.services import ler_planilha_cadastro_clientes_ixc
+
+        arquivo = _xlsx_cadastro_cliente(
+            [["CLIENTE A", "1", "", "SIM"], [None, None, None, None], ["CLIENTE C", "3", "", "SIM"]]
+        )
+        df, resumo = ler_planilha_cadastro_clientes_ixc(arquivo)
+
+        self.assertEqual([indice + 2 for indice in df.index], [2, 4])
+        self.assertEqual(resumo["linhas_com_cliente"], 2)
+
+    def test_recusa_planilha_acima_do_limite_informando_a_quantidade(self):
+        from apps.backoffice.services import (
+            PlanilhaCadastroClienteForaDoLimiteError,
+            ler_planilha_cadastro_clientes_ixc,
+        )
+
+        arquivo = _xlsx_cadastro_cliente(
+            [[f"CLIENTE {n}", str(n), "", "SIM"] for n in range(3)], linhas_sem_cliente_no_fim=10
+        )
+        with patch("apps.backoffice.services.LIMITE_LINHAS_CADASTRO_CLIENTE_IXC", 2), \
+                patch("apps.backoffice.services.pd.read_excel") as read_excel:
+            with self.assertRaises(PlanilhaCadastroClienteForaDoLimiteError) as erro:
+                ler_planilha_cadastro_clientes_ixc(arquivo)
+
+        read_excel.assert_not_called()  # recusa antes de carregar a planilha
+        self.assertIn("3 clientes", str(erro.exception))
+        self.assertIn("limite e 2", str(erro.exception))
+        self.assertIn("13 linhas ao todo", str(erro.exception))
+
+    def test_aceita_exatamente_o_limite(self):
+        from apps.backoffice.services import ler_planilha_cadastro_clientes_ixc
+
+        arquivo = _xlsx_cadastro_cliente([[f"CLIENTE {n}", str(n), "", "SIM"] for n in range(2)])
+        with patch("apps.backoffice.services.LIMITE_LINHAS_CADASTRO_CLIENTE_IXC", 2):
+            df, _ = ler_planilha_cadastro_clientes_ixc(arquivo)
+        self.assertEqual(len(df), 2)
+
+    def test_csv_tambem_respeita_o_limite(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        from apps.backoffice.services import (
+            PlanilhaCadastroClienteForaDoLimiteError,
+            ler_planilha_cadastro_clientes_ixc,
+        )
+
+        arquivo = SimpleUploadedFile("clientes.csv", b"")
+        lido = pd.DataFrame({"Razao_Social": ["A", "B", "C", None, ""], "CNPJ_CPF": ["1", "2", "3", None, ""]})
+        with patch("apps.backoffice.services.LIMITE_LINHAS_CADASTRO_CLIENTE_IXC", 2), \
+                patch("apps.backoffice.services.ler_dataframe_upload", return_value=lido):
+            with self.assertRaises(PlanilhaCadastroClienteForaDoLimiteError):
+                ler_planilha_cadastro_clientes_ixc(arquivo)
+
+    @patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None)
+    @patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=lambda *args, **kwargs: [])
+    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
+    @patch("apps.backoffice.services.adicionar_itens_auditoria")
+    @patch("apps.backoffice.services.registrar_auditoria_integracao")
+    def test_cnpj_duplicado_marca_as_linhas_certas_com_linha_vazia_no_meio(self, *_mocks):
+        from apps.backoffice.services import processar_cadastro_clientes_ixc
+
+        arquivo = _xlsx_cadastro_cliente(
+            [
+                ["CLIENTE A", "11.111.111/0001-11", "", "SIM"],
+                [None, None, None, None],
+                ["CLIENTE B", "22.222.222/0001-22", "", "SIM"],
+                ["CLIENTE C", "11.111.111/0001-11", "", "SIM"],
+            ]
+        )
+        output, filename, resumo = processar_cadastro_clientes_ixc(arquivo, Mock(is_authenticated=False))
+
+        relatorio = pd.read_excel(output)
+        self.assertEqual(filename, "Validacao_Cadastro_Clientes_IXC.xlsx")
+        self.assertEqual(list(relatorio["Status_Validacao"].str.startswith("ERRO")), [True, False, True])
+        self.assertIn("linha(s) 5", relatorio.loc[0, "Erros_Validacao"])  # numero real da linha de C
+        self.assertIn("linha(s) 2", relatorio.loc[2, "Erros_Validacao"])
+        self.assertEqual(resumo, {"linhas_no_arquivo": 4, "linhas_com_cliente": 3})
+
+
+class ProgressoCadastroClienteIXCTests(TestCase):
+    """Tela de Clientes IXC acompanha a execucao: fase, linha, cliente e contadores."""
+
+    def _planilha(self):
+        return _xlsx_cadastro_cliente(
+            [
+                ["CLIENTE A", "11.111.111/0001-11", "", "SIM"],
+                ["CLIENTE B", "22.222.222/0001-22", "", "SIM"],
+            ],
+            linhas_sem_cliente_no_fim=5,
+        )
+
+    def _progresso_atual(self, execucao_id):
+        from apps.backoffice.services import obter_progresso_cadastro_clientes_ixc
+
+        return obter_progresso_cadastro_clientes_ixc(execucao_id)
+
+    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
+    def test_validacao_grava_linha_e_cliente_e_termina_recusada(self, _opcoes):
+        from apps.backoffice.services import processar_cadastro_clientes_ixc
+
+        vistos = []
+
+        def validar(linha, *args, **kwargs):
+            vistos.append(self._progresso_atual("exec-validacao"))
+            return ["Email e obrigatorio."] if linha["Razao_Social"] == "CLIENTE B" else []
+
+        with patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=validar), \
+                patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None):
+            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-validacao")
+
+        self.assertEqual([v["status"] for v in vistos], ["em_andamento", "em_andamento"])
+        self.assertEqual([v["fase"] for v in vistos], ["validacao", "validacao"])
+        self.assertEqual([(v["posicao"], v["linha_atual"], v["razao_social"]) for v in vistos],
+                         [(1, 2, "CLIENTE A"), (2, 3, "CLIENTE B")])
+        self.assertEqual(vistos[1]["ok"], 1)  # contador ja inclui o cliente A
+        self.assertEqual(vistos[0]["total"], 2)
+        self.assertEqual(vistos[0]["linhas_no_arquivo"], 7)
+        self.assertEqual(self._progresso_atual("exec-validacao"), {"status": "recusado", "total": 2, "ok": 1, "erros": 1})
+
+    @patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None)
+    @patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=lambda *a, **k: [])
+    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
+    def test_envio_grava_fase_envio_e_termina_concluido(self, *_mocks):
+        from apps.backoffice.services import processar_cadastro_clientes_ixc
+
+        vistos = []
+
+        def cadastrar(linha, usuario_sistema=None):
+            vistos.append(self._progresso_atual("exec-envio"))
+            return True, "Cliente cadastrado.", "123"
+
+        with patch("apps.backoffice.services.executar_cadastro_cliente_ixc", side_effect=cadastrar):
+            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-envio")
+
+        self.assertEqual([(v["fase"], v["posicao"], v["ok"]) for v in vistos], [("envio", 1, 0), ("envio", 2, 1)])
+        self.assertEqual(self._progresso_atual("exec-envio"), {"status": "concluido", "total": 2, "ok": 2, "erros": 0})
+
+    def test_execucao_desconhecida_ou_vazia_nao_encontrada(self):
+        self.assertEqual(self._progresso_atual(""), {"status": "nao_encontrado"})
+        self.assertEqual(self._progresso_atual("nao-existe"), {"status": "nao_encontrado"})
+
+    @patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None)
+    @patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=lambda *a, **k: [])
+    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
+    def test_sem_execucao_id_nao_grava_progresso(self, *_mocks):
+        from apps.backoffice.services import processar_cadastro_clientes_ixc
+        from apps.core.models import IntegrationAudit
+
+        with patch("apps.backoffice.services.executar_cadastro_cliente_ixc", return_value=(True, "ok", "1")):
+            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False))
+
+        audit = IntegrationAudit.objects.get(action="importacao_planilha", integration="cadastro_cliente_ixc")
+        self.assertFalse(audit.progresso_atual)
+
+    def test_leitura_informa_linha_lida_e_clientes_encontrados(self):
+        from apps.backoffice.services import processar_cadastro_clientes_ixc
+
+        vistos = []
+
+        def validar(*args, **kwargs):
+            return ["Email e obrigatorio."]  # barra na validacao: nada e enviado
+
+        original = __import__("apps.backoffice.services", fromlist=["x"])._registrar_progresso_cadastro
+
+        def registrar(audit, execucao_id, **progresso):
+            vistos.append(progresso)
+            original(audit, execucao_id, **progresso)
+
+        with patch("apps.backoffice.services.INTERVALO_PROGRESSO_LEITURA", 2), \
+                patch("apps.backoffice.services._registrar_progresso_cadastro", side_effect=registrar), \
+                patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[]), \
+                patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=validar), \
+                patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None):
+            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-leitura")
+
+        leitura = [v for v in vistos if v["fase"] == "leitura"]
+        self.assertEqual(leitura[0], {"fase": "leitura", "linha_leitura": 0})
+        self.assertEqual([v["linha_leitura"] for v in leitura[1:]], [3, 5, 7])
+        self.assertEqual(leitura[1]["clientes_encontrados"], 2)
+        self.assertEqual(leitura[1]["linhas_estimadas"], 7)
+        carregando = [v for v in vistos if v["fase"] == "carregando"]
+        self.assertEqual(carregando, [{"fase": "carregando", "linhas_no_arquivo": 7, "linhas_com_cliente": 2}])
+
+    def test_recusa_por_limite_fica_registrada_e_aparece_no_progresso(self):
+        from apps.backoffice.services import (
+            PlanilhaCadastroClienteForaDoLimiteError,
+            processar_cadastro_clientes_ixc,
+        )
+
+        with patch("apps.backoffice.services.LIMITE_LINHAS_CADASTRO_CLIENTE_IXC", 1):
+            with self.assertRaises(PlanilhaCadastroClienteForaDoLimiteError):
+                processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-limite")
+
+        progresso = self._progresso_atual("exec-limite")
+        self.assertEqual(progresso["status"], "recusado_limite")
+        self.assertIn("2 clientes", progresso["mensagem"])

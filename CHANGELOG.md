@@ -2,6 +2,17 @@
 
 Este arquivo registra as versoes publicadas do sistema e os principais itens adicionados ou alterados em cada release.
 
+## 2026-12-15 - Cadastro de clientes IXC
+
+Corrigido:
+- planilha com linhas vazias, formatadas ou com formula ate o fim da aba (1 milhao de linhas) era lida inteira e esgotava a memoria do servidor 192.168.90.109; agora so as linhas com `Razao_Social` sao carregadas e a contagem e feita sem abrir a planilha inteira
+- cabecalhos do modelo com `*` (ex.: `Razao_Social*`) nao eram reconhecidos e nenhuma linha era processada (0 sucessos e 0 erros)
+- usuario era deslogado (erro 403) quando outro sistema Django aberto no mesmo endereco (ex.: Pos-venda no 192.168.90.109) trocava o cookie; os cookies passam a se chamar `sgpspeed_sessionid` e `sgpspeed_csrftoken` (todos precisam entrar de novo uma vez)
+
+Adicionado:
+- limite de 2.000 clientes por planilha, com aviso na tela mostrando quantos clientes e quantas linhas o arquivo tem
+- acompanhamento na tela: etapa (leitura, validacao, cadastro), linha e cliente em processamento, barra de progresso, contadores de OK/erro e tempo decorrido
+
 ## v1.8.1 - 2026-07-01
 
 Melhorado:

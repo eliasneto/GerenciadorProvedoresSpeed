@@ -595,7 +595,7 @@
         fetch('{% url "minhas_cotacoes_enviar_email" %}', {
             method: 'POST',
             headers: {
-                'X-CSRFToken': getCookie('csrftoken'),
+                'X-CSRFToken': getCookie('sgpspeed_csrftoken'),
             },
             body: formData,
         })

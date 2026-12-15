@@ -20,6 +20,9 @@
         <p class="mt-3 text-[10px] font-bold uppercase tracking-widest text-gray-400">
             Razao_Social, CNPJ_CPF e confirmacao obrigatorios.
         </p>
+        <p class="mt-1 text-[10px] font-bold uppercase tracking-widest text-gray-400">
+            Maximo de 2.000 clientes por planilha (linhas vazias sao ignoradas).
+        </p>
     </div>
 
     <form method="POST" action="{% url 'backoffice:cadastrar_clientes_ixc' %}" enctype="multipart/form-data" class="space-y-6 flex-1 flex flex-col justify-end" id="formCadastroClienteIXC">
@@ -38,14 +41,42 @@
             </label>
         </div>
 
-        <div id="areaLoadingCadastroCliente" class="hidden flex flex-col items-center justify-center gap-3 mt-4 py-2">
-            <div class="w-6 h-6 border-4 border-gray-100 border-t-ageis-yellow rounded-full animate-spin"></div>
-            <span class="text-[10px] font-black uppercase tracking-widest text-gray-500">Cadastrando Clientes...</span>
+        <div id="areaLoadingCadastroCliente" class="hidden mt-4 bg-gray-50 border border-gray-100 rounded-2xl p-4 text-left space-y-3">
+            <div class="flex items-center justify-between gap-3">
+                <div class="flex items-center gap-2 min-w-0">
+                    <div class="w-4 h-4 shrink-0 border-2 border-gray-200 border-t-ageis-yellow rounded-full animate-spin"></div>
+                    <span id="faseCadastroCliente" class="text-[10px] font-black uppercase tracking-widest text-gray-700 truncate">Enviando planilha...</span>
+                </div>
+                <span id="tempoCadastroCliente" class="text-[10px] font-bold text-gray-400 tabular-nums shrink-0">00:00</span>
+            </div>
+
+            <div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
+                <div id="barraCadastroCliente" class="h-full bg-ageis-yellow rounded-full transition-all duration-500" style="width: 0%"></div>
+            </div>
+
+            <div class="flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-gray-500">
+                <span id="contadorCadastroCliente">—</span>
+                <span id="percentualCadastroCliente" class="tabular-nums">0%</span>
+            </div>
+
+            <p id="linhaAtualCadastroCliente" class="hidden text-xs text-gray-600 truncate"></p>
+
+            <div class="flex gap-2 text-[10px] font-black uppercase tracking-widest">
+                <span class="flex-1 text-center bg-green-50 text-green-700 border border-green-100 rounded-lg py-1.5">OK <span id="okCadastroCliente" class="tabular-nums">0</span></span>
+                <span class="flex-1 text-center bg-red-50 text-red-700 border border-red-100 rounded-lg py-1.5">Erro <span id="errosCadastroCliente" class="tabular-nums">0</span></span>
+            </div>
+
+            <p id="linhasIgnoradasCadastroCliente" class="hidden text-[10px] font-bold uppercase tracking-widest text-gray-400"></p>
         </div>
 
         <div id="areaSucessoCadastroCliente" class="hidden flex items-center justify-center gap-2 mt-4 bg-green-50 border border-green-100 py-3 px-4 rounded-xl">
             <i data-lucide="check-circle" class="w-5 h-5 text-green-500"></i>
             <span class="text-[10px] font-black uppercase tracking-widest text-green-700">Relatorio Baixado!</span>
+        </div>
+        <p id="resumoLinhasCadastroCliente" class="hidden mt-3 text-center text-xs font-bold text-gray-600"></p>
+
+        <div id="areaErroCadastroCliente" class="hidden mt-4 bg-red-50 border border-red-100 py-3 px-4 rounded-xl text-left">
+            <span id="mensagemErroCadastroCliente" class="text-xs font-bold text-red-700"></span>
         </div>
 
         <button type="submit" id="btnSubmitCadastroCliente" class="w-full bg-ageis-black hover:bg-gray-900 text-ageis-yellow font-black uppercase italic tracking-widest py-4 rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2 group mt-auto">
@@ -69,6 +100,135 @@
         const btnSubmitCadastroCliente = document.getElementById('btnSubmitCadastroCliente');
         const areaLoadingCadastroCliente = document.getElementById('areaLoadingCadastroCliente');
         const areaSucessoCadastroCliente = document.getElementById('areaSucessoCadastroCliente');
+        const resumoLinhasCadastroCliente = document.getElementById('resumoLinhasCadastroCliente');
+        const areaErroCadastroCliente = document.getElementById('areaErroCadastroCliente');
+        const mensagemErroCadastroCliente = document.getElementById('mensagemErroCadastroCliente');
+        const progressoUrlCadastroCliente = "{% url 'backoffice:progresso_cadastro_clientes_ixc' %}";
+        const elementos = {
+            fase: document.getElementById('faseCadastroCliente'),
+            tempo: document.getElementById('tempoCadastroCliente'),
+            barra: document.getElementById('barraCadastroCliente'),
+            contador: document.getElementById('contadorCadastroCliente'),
+            percentual: document.getElementById('percentualCadastroCliente'),
+            linhaAtual: document.getElementById('linhaAtualCadastroCliente'),
+            ok: document.getElementById('okCadastroCliente'),
+            erros: document.getElementById('errosCadastroCliente'),
+            ignoradas: document.getElementById('linhasIgnoradasCadastroCliente'),
+        };
+        const NOMES_FASE = {
+            leitura: 'Etapa 1 de 3 - Lendo a planilha',
+            carregando: 'Etapa 1 de 3 - Carregando os clientes',
+            preparando: 'Etapa 2 de 3 - Buscando tipos de cliente e filiais no IXC',
+            validacao: 'Etapa 2 de 3 - Validando clientes',
+            envio: 'Etapa 3 de 3 - Cadastrando no IXC',
+        };
+        const formatarNumero = (valor) => Number(valor || 0).toLocaleString('pt-BR');
+
+        function gerarExecucaoId() {
+            if (window.crypto && window.crypto.randomUUID) {
+                return window.crypto.randomUUID();
+            }
+            return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        }
+
+        function reiniciarPainel() {
+            elementos.fase.textContent = 'Enviando o arquivo...';
+            elementos.tempo.textContent = '00:00';
+            elementos.barra.style.width = '0%';
+            elementos.contador.textContent = 'Aguardando o servidor...';
+            elementos.percentual.textContent = '0%';
+            elementos.linhaAtual.classList.add('hidden');
+            elementos.ok.textContent = '0';
+            elementos.erros.textContent = '0';
+            elementos.ignoradas.classList.add('hidden');
+        }
+
+        function atualizarBarra(percentual) {
+            const valor = Math.max(0, Math.min(100, Math.round(percentual)));
+            elementos.barra.style.width = `${valor}%`;
+            elementos.percentual.textContent = `${valor}%`;
+        }
+
+        function mostrarProgresso(progresso) {
+            if (progresso.status !== 'em_andamento') return;
+            elementos.fase.textContent = NOMES_FASE[progresso.fase] || 'Processando...';
+
+            if (progresso.fase === 'leitura') {
+                const lidas = Number(progresso.linha_leitura || 0);
+                const estimadas = Number(progresso.linhas_estimadas || 0);
+                atualizarBarra(estimadas ? lidas / estimadas * 100 : 0);
+                elementos.contador.textContent = estimadas
+                    ? `Linha ${formatarNumero(lidas)} de ${formatarNumero(estimadas)}`
+                    : (lidas ? `Linha ${formatarNumero(lidas)}` : 'Abrindo o arquivo...');
+                elementos.linhaAtual.textContent = `${formatarNumero(progresso.clientes_encontrados)} cliente(s) encontrado(s) ate agora`;
+                elementos.linhaAtual.classList.toggle('hidden', !lidas);
+                return;
+            }
+
+            if (progresso.fase === 'carregando') {
+                atualizarBarra(100);
+                elementos.contador.textContent = `${formatarNumero(progresso.linhas_com_cliente)} cliente(s) na planilha`;
+                elementos.linhaAtual.classList.add('hidden');
+            } else {
+                // Validacao e envio: barra de 0 a 100% em cada etapa.
+                const total = Number(progresso.total || 0);
+                const posicao = Number(progresso.posicao || 0);
+                atualizarBarra(total && posicao ? (posicao - 1) / total * 100 : 0);
+                elementos.contador.textContent = posicao
+                    ? `Cliente ${formatarNumero(posicao)} de ${formatarNumero(total)}`
+                    : `${formatarNumero(total)} cliente(s) na planilha`;
+                elementos.ok.textContent = formatarNumero(progresso.ok);
+                elementos.erros.textContent = formatarNumero(progresso.erros);
+                if (progresso.linha_atual) {
+                    const nome = progresso.razao_social ? ` - ${progresso.razao_social}` : '';
+                    elementos.linhaAtual.textContent = `Linha ${formatarNumero(progresso.linha_atual)} da planilha${nome}`;
+                    elementos.linhaAtual.classList.remove('hidden');
+                }
+            }
+
+            const ignoradas = Number(progresso.linhas_no_arquivo || 0) - Number(progresso.linhas_com_cliente || 0);
+            if (ignoradas > 0) {
+                elementos.ignoradas.textContent = `${formatarNumero(ignoradas)} linha(s) sem cliente ignorada(s)`;
+                elementos.ignoradas.classList.remove('hidden');
+            }
+        }
+
+        async function consultarProgresso(execucaoId) {
+            const resposta = await fetch(`${progressoUrlCadastroCliente}?execucao_id=${encodeURIComponent(execucaoId)}`, {
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            });
+            return resposta.ok ? resposta.json() : null;
+        }
+
+        function iniciarAcompanhamento(execucaoId) {
+            const inicio = Date.now();
+            const relogio = setInterval(function () {
+                const segundos = Math.floor((Date.now() - inicio) / 1000);
+                const horas = Math.floor(segundos / 3600);
+                const mmss = `${String(Math.floor(segundos / 60) % 60).padStart(2, '0')}:${String(segundos % 60).padStart(2, '0')}`;
+                elementos.tempo.textContent = horas ? `${horas}:${mmss}` : mmss;
+            }, 1000);
+            const polling = setInterval(async function () {
+                try {
+                    const progresso = await consultarProgresso(execucaoId);
+                    if (progresso) mostrarProgresso(progresso);
+                } catch (erroPolling) {
+                    // Falha de polling nao deve interromper o processamento principal.
+                }
+            }, 2000);
+            return () => { clearInterval(relogio); clearInterval(polling); };
+        }
+
+        function textoResultadoFinal(resultado) {
+            if (!resultado) return '';
+            if (resultado.status === 'recusado') {
+                return `Planilha barrada na validacao: ${formatarNumero(resultado.erros)} cliente(s) com erro e ${formatarNumero(resultado.ok)} OK. Nada foi cadastrado no IXC - corrija as linhas do relatorio e envie de novo.`;
+            }
+            if (resultado.status === 'concluido') {
+                return `Cadastro concluido: ${formatarNumero(resultado.ok)} cliente(s) cadastrado(s) e ${formatarNumero(resultado.erros)} com erro.`;
+            }
+            return '';
+        }
 
         if (formCadastroCliente && arquivoInputCadastroCliente && btnSubmitCadastroCliente) {
             formCadastroCliente.addEventListener('submit', async function (e) {
@@ -77,17 +237,35 @@
 
                 btnSubmitCadastroCliente.classList.add('hidden');
                 areaSucessoCadastroCliente.classList.add('hidden');
+                resumoLinhasCadastroCliente.classList.add('hidden');
+                areaErroCadastroCliente.classList.add('hidden');
+                reiniciarPainel();
                 areaLoadingCadastroCliente.classList.remove('hidden');
+
+                const execucaoId = gerarExecucaoId();
+                const pararAcompanhamento = iniciarAcompanhamento(execucaoId);
 
                 try {
                     const formData = new FormData(formCadastroCliente);
+                    formData.append('execucao_id', execucaoId);
                     const response = await fetch(formCadastroCliente.action, {
                         method: 'POST',
                         body: formData,
                         headers: { 'X-Requested-With': 'XMLHttpRequest' }
                     });
+                    pararAcompanhamento();
 
-                    if (response.ok) {
+                    const tipoResposta = response.headers.get('Content-Type') || '';
+                    if (!response.ok && tipoResposta.includes('application/json')) {
+                        const dados = await response.json();
+                        mensagemErroCadastroCliente.textContent = dados.erro || 'Planilha recusada.';
+                        areaLoadingCadastroCliente.classList.add('hidden');
+                        areaErroCadastroCliente.classList.remove('hidden');
+                        btnSubmitCadastroCliente.classList.remove('hidden');
+                        return;
+                    }
+
+                    if (response.ok && tipoResposta.includes('spreadsheetml')) {
                         const blob = await response.blob();
                         const url = window.URL.createObjectURL(blob);
                         const a = document.createElement('a');
@@ -97,6 +275,14 @@
                         a.click();
                         a.remove();
                         window.URL.revokeObjectURL(url);
+
+                        let resultado = null;
+                        try { resultado = await consultarProgresso(execucaoId); } catch (erroFinal) { /* resumo opcional */ }
+                        const resumo = textoResultadoFinal(resultado);
+                        if (resumo) {
+                            resumoLinhasCadastroCliente.textContent = resumo;
+                            resumoLinhasCadastroCliente.classList.remove('hidden');
+                        }
 
                         areaLoadingCadastroCliente.classList.add('hidden');
                         areaSucessoCadastroCliente.classList.remove('hidden');
@@ -112,6 +298,7 @@
                         window.location.reload();
                     }
                 } catch (error) {
+                    pararAcompanhamento();
                     alert("Falha na conexão. Tente novamente.");
                     window.location.reload();
                 }

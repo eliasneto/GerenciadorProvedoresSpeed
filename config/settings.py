@@ -228,6 +228,13 @@ SESSION_COOKIE_AGE = 1800
 SESSION_SAVE_EVERY_REQUEST = True
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 
+# Cookies com nome proprio: o navegador nao separa cookies por porta, e outros sistemas
+# Django no mesmo host (ex.: 192.168.90.109 / localhost) usam "sessionid"/"csrftoken".
+# Uma aba aberta em outro sistema sobrescrevia o cookie e deslogava o usuario (403 no meio
+# do cadastro de clientes IXC em 15/12/2026).
+SESSION_COOKIE_NAME = "sgpspeed_sessionid"
+CSRF_COOKIE_NAME = "sgpspeed_csrftoken"
+
 CSRF_TRUSTED_ORIGINS = [
     "http://localhost:8003",
     "http://127.0.0.1:8003",

@@ -11,9 +11,16 @@ import logging
 import re
 from io import BytesIO
 
+import openpyxl
 import pandas as pd
 
-from apps.core.integration_audit import dataframe_to_records, registrar_auditoria_integracao
+from apps.core.integration_audit import (
+    _json_safe,
+    adicionar_itens_auditoria,
+    dataframe_to_records,
+    registrar_auditoria_integracao,
+)
+from apps.core.models import IntegrationAudit
 from apps.integracoes.ixc.services.cadastrar_cliente_ixc import (
     detectar_cnpj_duplicado_na_planilha,
     executar_cadastro_cliente_ixc,
@@ -32,6 +39,21 @@ from apps.integracoes.ixc.client import IXCClient
 logger = logging.getLogger(__name__)
 
 CADASTRO_CLIENTE_IXC_INTEGRATION = "cadastro_cliente_ixc"
+
+# Cada linha consulta o IXC (duplicidade) dentro da propria requisicao web: planilha
+# grande prende o worker por horas e, lida inteira, esgota a memoria do servidor
+# (15/12/2026: aba formatada ate o fim do Excel = 1.048.451 linhas lidas).
+LIMITE_LINHAS_CADASTRO_CLIENTE_IXC = 2000
+# De quantas em quantas linhas a leitura da planilha informa o andamento para a tela.
+INTERVALO_PROGRESSO_LEITURA = 10000
+
+
+class PlanilhaCadastroClienteForaDoLimiteError(ValueError):
+    """Planilha com mais clientes que o limite: recusada antes de qualquer processamento."""
+
+
+def _formatar_quantidade(numero):
+    return f"{numero:,}".replace(",", ".")
 
 
 def serializar_linha_para_auditoria(dataframe, index):
@@ -58,14 +80,132 @@ def _ler_planilha_com_fallback(arquivo):
             return pd.read_csv(arquivo, sep=None, engine="python", encoding="latin1")
 
 
+def _normalizar_nome_coluna(coluna):
+    return re.sub(r"\s*\*\s*$", "", str(coluna).replace("﻿", "").strip())
+
+
 def ler_dataframe_upload(arquivo):
     """Le a planilha e normaliza nomes de coluna (remove BOM/espacos/asterisco de obrigatoriedade)."""
     df = _ler_planilha_com_fallback(arquivo).copy()
-    df.columns = [
-        re.sub(r"\s*\*\s*$", "", str(coluna).replace("﻿", "").strip())
-        for coluna in df.columns
-    ]
+    df.columns = [_normalizar_nome_coluna(coluna) for coluna in df.columns]
     return df
+
+
+def _valor_preenchido(valor):
+    if valor is None:
+        return False
+    if isinstance(valor, float) and pd.isna(valor):
+        return False
+    return str(valor).strip() != ""
+
+
+def _contar_clientes_excel(arquivo, ao_avancar=None):
+    """Percorre so a coluna Razao_Social em modo streaming, sem carregar a planilha na memoria.
+
+    Retorna (linhas_no_arquivo, linhas_com_cliente, ultima_linha_com_cliente) ou None quando o
+    arquivo nao e .xlsx legivel pelo openpyxl ou nao tem a coluna (o fluxo normal trata o erro).
+    ao_avancar(linha_leitura, linhas_estimadas, clientes_encontrados) e chamado a cada
+    INTERVALO_PROGRESSO_LEITURA linhas.
+    """
+    try:
+        workbook = openpyxl.load_workbook(arquivo, read_only=True, data_only=True)
+    except Exception:
+        return None
+    try:
+        worksheet = workbook.worksheets[0]
+        cabecalho = next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        nomes = [_normalizar_nome_coluna(coluna).lower() for coluna in cabecalho]
+        if "razao_social" not in nomes:
+            return None
+        coluna = nomes.index("razao_social") + 1
+        # Dimensao gravada no arquivo (pode faltar): so serve de estimativa para a barra.
+        linhas_estimadas = max((worksheet.max_row or 0) - 1, 0)
+
+        linhas_no_arquivo = 0
+        linhas_com_cliente = 0
+        ultima_linha_com_cliente = 1
+        celulas = worksheet.iter_rows(min_row=2, min_col=coluna, max_col=coluna, values_only=True)
+        for numero_linha, (valor,) in enumerate(celulas, start=2):
+            linhas_no_arquivo += 1
+            if _valor_preenchido(valor):
+                linhas_com_cliente += 1
+                ultima_linha_com_cliente = numero_linha
+            if ao_avancar and linhas_no_arquivo % INTERVALO_PROGRESSO_LEITURA == 0:
+                ao_avancar(numero_linha, linhas_estimadas, linhas_com_cliente)
+        return linhas_no_arquivo, linhas_com_cliente, ultima_linha_com_cliente
+    finally:
+        workbook.close()
+
+
+def _mensagem_limite_excedido(linhas_com_cliente, linhas_no_arquivo):
+    mensagem = (
+        f"A planilha tem {_formatar_quantidade(linhas_com_cliente)} clientes "
+        f"(linhas com Razao_Social preenchida). O limite e "
+        f"{_formatar_quantidade(LIMITE_LINHAS_CADASTRO_CLIENTE_IXC)} por envio: "
+        "divida a planilha em arquivos menores e envie um de cada vez."
+    )
+    if linhas_no_arquivo > linhas_com_cliente:
+        mensagem += (
+            f" O arquivo tem {_formatar_quantidade(linhas_no_arquivo)} linhas ao todo; "
+            "linhas sem cliente (vazias, formatadas ou so com formula) sao ignoradas."
+        )
+    return mensagem
+
+
+def ler_planilha_cadastro_clientes_ixc(arquivo, ao_avancar=None):
+    """Le a planilha do cadastro de clientes IXC mantendo so as linhas com cliente (Razao_Social).
+
+    Recusa com PlanilhaCadastroClienteForaDoLimiteError quando passa de
+    LIMITE_LINHAS_CADASTRO_CLIENTE_IXC. No .xlsx a contagem e feita antes de montar o
+    DataFrame, e a leitura para na ultima linha com cliente: linhas vazias ou com
+    formula ate o fim da aba nao chegam a ser carregadas.
+
+    Retorna (df, resumo) com resumo = {"linhas_no_arquivo", "linhas_com_cliente"}.
+    ao_avancar(fase, **dados) informa o andamento da leitura (fases "leitura" e "carregando").
+    O indice do df e o da planilha (linha_numero = indice + 2), igual ao fluxo anterior.
+    """
+    contagem = None
+    if not arquivo.name.lower().endswith(".csv"):
+        avancar_leitura = None
+        if ao_avancar:
+            def avancar_leitura(linha_leitura, linhas_estimadas, clientes_encontrados):
+                ao_avancar(
+                    "leitura", linha_leitura=linha_leitura, linhas_estimadas=linhas_estimadas,
+                    clientes_encontrados=clientes_encontrados,
+                )
+        contagem = _contar_clientes_excel(arquivo, ao_avancar=avancar_leitura)
+        arquivo.seek(0)
+
+    if contagem is not None:
+        linhas_no_arquivo, linhas_com_cliente, ultima_linha_com_cliente = contagem
+        if linhas_com_cliente > LIMITE_LINHAS_CADASTRO_CLIENTE_IXC:
+            raise PlanilhaCadastroClienteForaDoLimiteError(
+                _mensagem_limite_excedido(linhas_com_cliente, linhas_no_arquivo)
+            )
+        if ao_avancar:
+            ao_avancar(
+                "carregando", linhas_no_arquivo=linhas_no_arquivo, linhas_com_cliente=linhas_com_cliente,
+            )
+        df = pd.read_excel(arquivo, nrows=ultima_linha_com_cliente - 1)
+        df.columns = [_normalizar_nome_coluna(coluna) for coluna in df.columns]
+    else:
+        df = ler_dataframe_upload(arquivo)
+        linhas_no_arquivo = len(df)
+
+    coluna_razao = next((c for c in df.columns if str(c).lower() == "razao_social"), None)
+    if coluna_razao is None:
+        df = df.iloc[0:0]
+    else:
+        df = df[df[coluna_razao].map(_valor_preenchido)].copy()
+        if coluna_razao != "Razao_Social":
+            df = df.rename(columns={coluna_razao: "Razao_Social"})
+
+    linhas_com_cliente = len(df)
+    if linhas_com_cliente > LIMITE_LINHAS_CADASTRO_CLIENTE_IXC:
+        raise PlanilhaCadastroClienteForaDoLimiteError(
+            _mensagem_limite_excedido(linhas_com_cliente, linhas_no_arquivo)
+        )
+    return df, {"linhas_no_arquivo": linhas_no_arquivo, "linhas_com_cliente": linhas_com_cliente}
 
 
 def buscar_opcoes_ixc(endpoint, campo_nome="nome", limite=200):
@@ -293,18 +433,50 @@ def processar_atendimento_import(arquivo, usuario):
     return output, "Relatorio_OS_IXC.xlsx"
 
 
-def processar_cadastro_clientes_ixc(arquivo, usuario):
-    """Retorna (output: BytesIO, filename: str)."""
-    df = _ler_planilha_com_fallback(arquivo)
-    itens_importados = dataframe_to_records(df)
-    registrar_auditoria_integracao(
+def _registrar_progresso_cadastro(audit, execucao_id, **progresso):
+    """Grava a etapa/linha atual na auditoria da importacao para a tela acompanhar (polling)."""
+    if not execucao_id:
+        return
+    audit.progresso_atual = progresso
+    audit.save(update_fields=["progresso_atual"])
+
+
+def processar_cadastro_clientes_ixc(arquivo, usuario, execucao_id=None):
+    """Retorna (output: BytesIO, filename: str, resumo: dict com linhas_no_arquivo/linhas_com_cliente).
+
+    Levanta PlanilhaCadastroClienteForaDoLimiteError quando a planilha passa do limite.
+    Com execucao_id, grava o progresso de cada linha (obter_progresso_cadastro_clientes_ixc).
+    """
+    # A auditoria da importacao e aberta antes da leitura para a tela acompanhar tambem a
+    # leitura (planilha grande leva mais de 1 minuto so para ser percorrida).
+    audit_importacao = registrar_auditoria_integracao(
         integration=CADASTRO_CLIENTE_IXC_INTEGRATION,
         action="importacao_planilha",
         usuario=usuario,
         arquivo_nome=arquivo.name,
-        total_registros=len(itens_importados),
-        detalhes={"colunas": list(df.columns)},
-        itens=itens_importados,
+        execucao_id=execucao_id,
+    )
+    _registrar_progresso_cadastro(audit_importacao, execucao_id, fase="leitura", linha_leitura=0)
+
+    def ao_avancar_leitura(fase, **dados):
+        _registrar_progresso_cadastro(audit_importacao, execucao_id, fase=fase, **dados)
+
+    try:
+        df, resumo = ler_planilha_cadastro_clientes_ixc(arquivo, ao_avancar=ao_avancar_leitura)
+    except PlanilhaCadastroClienteForaDoLimiteError as exc:
+        audit_importacao.action = "planilha_recusada_limite"
+        audit_importacao.detalhes_json = {"motivo": str(exc)}
+        audit_importacao.save(update_fields=["action", "detalhes_json"])
+        raise
+
+    itens_importados = dataframe_to_records(df)
+    total_clientes = len(itens_importados)
+    audit_importacao.total_registros = total_clientes
+    audit_importacao.detalhes_json = _json_safe({"colunas": list(df.columns), **resumo})
+    audit_importacao.save(update_fields=["total_registros", "detalhes_json"])
+    adicionar_itens_auditoria(audit_importacao, itens_importados)
+    _registrar_progresso_cadastro(
+        audit_importacao, execucao_id, fase="preparando", total=total_clientes, **resumo
     )
 
     # --- fase 1: pre-validacao de todos os registros ---
@@ -316,15 +488,25 @@ def processar_cadastro_clientes_ixc(arquivo, usuario):
     df["Status_Validacao"] = ""
     df["Erros_Validacao"] = ""
 
-    linhas_planilha = [dict(linha) for _, linha in df.iterrows()]
+    # detectar_cnpj_duplicado_na_planilha usa a posicao na lista como indice da planilha
+    # (e para citar as linhas na mensagem); as linhas sem cliente saem do df, entao a lista
+    # e montada na posicao original de cada linha, com {} no lugar das removidas.
+    linhas_planilha = [{} for _ in range(int(df.index.max()) + 1 if len(df) else 0)]
+    for index, linha in df.iterrows():
+        linhas_planilha[index] = dict(linha)
     erros_cnpj_duplicado_planilha = detectar_cnpj_duplicado_na_planilha(linhas_planilha)
 
     total_com_erro = 0
     total_ok = 0
 
-    for index, linha in df.iterrows():
+    for posicao, (index, linha) in enumerate(df.iterrows(), start=1):
         if not (pd.notna(linha.get("Razao_Social")) or pd.notna(linha.get("RAZAO_SOCIAL"))):
             continue
+        _registrar_progresso_cadastro(
+            audit_importacao, execucao_id, fase="validacao", posicao=posicao, total=total_clientes,
+            linha_atual=index + 2, razao_social=limpar_texto(linha.get("Razao_Social"))[:80],
+            ok=total_ok, erros=total_com_erro, **resumo,
+        )
         erros = validar_linha_pre_envio(dict(linha), ids_tipo_cliente, ids_filial)
 
         permitir_duplicidade = limpar_texto(linha.get("Permitir_Duplicidade")).upper() in {"SIM", "S", "TRUE", "1"}
@@ -362,6 +544,7 @@ def processar_cadastro_clientes_ixc(arquivo, usuario):
                 "registros_com_erro": total_com_erro,
                 "registros_ok": total_ok,
             },
+            execucao_id=execucao_id,
         )
 
         df_report = df[df["Status_Validacao"] != ""].copy()
@@ -397,7 +580,7 @@ def processar_cadastro_clientes_ixc(arquivo, usuario):
                 else:
                     worksheet.set_column(col_num, col_num, 22)
 
-        return output, "Validacao_Cadastro_Clientes_IXC.xlsx"
+        return output, "Validacao_Cadastro_Clientes_IXC.xlsx", resumo
 
     # --- fase 2: envio ao IXC (somente se todos passaram na validacao) ---
     df = df.drop(columns=["Status_Validacao", "Erros_Validacao"])
@@ -409,8 +592,13 @@ def processar_cadastro_clientes_ixc(arquivo, usuario):
     falhas = 0
     itens_execucao = []
 
-    for index, linha in df.iterrows():
+    for posicao, (index, linha) in enumerate(df.iterrows(), start=1):
         if pd.notna(linha.get("Razao_Social")) or pd.notna(linha.get("RAZAO_SOCIAL")):
+            _registrar_progresso_cadastro(
+                audit_importacao, execucao_id, fase="envio", posicao=posicao, total=total_clientes,
+                linha_atual=index + 2, razao_social=limpar_texto(linha.get("Razao_Social"))[:80],
+                ok=sucessos, erros=falhas, **resumo,
+            )
             try:
                 status, mensagem, cliente_ixc_id = executar_cadastro_cliente_ixc(linha, usuario_sistema=usuario)
             except Exception as exc_linha:
@@ -444,6 +632,7 @@ def processar_cadastro_clientes_ixc(arquivo, usuario):
         total_erros=falhas,
         detalhes={"colunas": list(df.columns)},
         itens=itens_execucao,
+        execucao_id=execucao_id,
     )
 
     output = BytesIO()
@@ -453,4 +642,46 @@ def processar_cadastro_clientes_ixc(arquivo, usuario):
         for col_num, _ in enumerate(df.columns.values):
             worksheet.set_column(col_num, col_num, 24 if df.columns[col_num] != "Mensagem_Importacao" else 90)
 
-    return output, "Relatorio_Cadastro_Clientes_IXC.xlsx"
+    return output, "Relatorio_Cadastro_Clientes_IXC.xlsx", resumo
+
+
+def obter_progresso_cadastro_clientes_ixc(execucao_id):
+    """Estado de uma execucao do cadastro de clientes IXC para a tela (polling).
+
+    status: nao_encontrado (upload ainda chegando), em_andamento (fase leitura/carregando/
+    preparando/validacao/envio, com linha e contadores), concluido (cadastro enviado ao IXC),
+    recusado (validacao barrou a planilha) ou recusado_limite (acima do limite de clientes).
+    """
+    if not execucao_id:
+        return {"status": "nao_encontrado"}
+
+    audits = {
+        audit.action: audit
+        for audit in IntegrationAudit.objects.filter(
+            integration=CADASTRO_CLIENTE_IXC_INTEGRATION, execucao_id=execucao_id
+        ).order_by("id")
+    }
+    if "execucao_integracao" in audits:
+        audit = audits["execucao_integracao"]
+        return {
+            "status": "concluido",
+            "total": audit.total_registros,
+            "ok": audit.total_sucessos,
+            "erros": audit.total_erros,
+        }
+    if "planilha_recusada_limite" in audits:
+        return {
+            "status": "recusado_limite",
+            "mensagem": (audits["planilha_recusada_limite"].detalhes_json or {}).get("motivo", ""),
+        }
+    if "validacao_planilha_recusada" in audits:
+        audit = audits["validacao_planilha_recusada"]
+        return {
+            "status": "recusado",
+            "total": audit.total_registros,
+            "ok": audit.total_registros - audit.total_erros,
+            "erros": audit.total_erros,
+        }
+    if "importacao_planilha" in audits:
+        return {"status": "em_andamento", **(audits["importacao_planilha"].progresso_atual or {})}
+    return {"status": "nao_encontrado"}

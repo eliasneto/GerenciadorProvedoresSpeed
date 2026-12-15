@@ -63,18 +63,23 @@ def registrar_auditoria_integracao(
         execucao_id=execucao_id or None,
     )
 
-    if itens:
-        IntegrationAuditItem.objects.bulk_create(
-            [
-                IntegrationAuditItem(
-                    audit=audit,
-                    linha_numero=item.get("linha_numero"),
-                    status=item.get("status", "importado"),
-                    mensagem=item.get("mensagem"),
-                    dados_json=_json_safe(item.get("dados_json") or {}),
-                )
-                for item in itens
-            ]
-        )
-
+    adicionar_itens_auditoria(audit, itens)
     return audit
+
+
+def adicionar_itens_auditoria(audit, itens):
+    """Grava as linhas de uma auditoria ja criada (ex.: aberta antes da leitura da planilha)."""
+    if not itens:
+        return
+    IntegrationAuditItem.objects.bulk_create(
+        [
+            IntegrationAuditItem(
+                audit=audit,
+                linha_numero=item.get("linha_numero"),
+                status=item.get("status", "importado"),
+                mensagem=item.get("mensagem"),
+                dados_json=_json_safe(item.get("dados_json") or {}),
+            )
+            for item in itens
+        ]
+    )

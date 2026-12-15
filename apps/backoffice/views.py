@@ -9,13 +9,15 @@ from django.contrib.auth.decorators import login_required, user_passes_test
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.db.models import Sum
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 
 from apps.core.integration_audit import registrar_auditoria_integracao
 from apps.backoffice.services import (
     CADASTRO_CLIENTE_IXC_INTEGRATION,
+    PlanilhaCadastroClienteForaDoLimiteError,
     buscar_opcoes_ixc,
+    obter_progresso_cadastro_clientes_ixc,
     processar_atendimento_import,
     processar_cadastro_clientes_ixc,
     processar_cotacao_import,
@@ -597,14 +599,31 @@ def cadastrar_clientes_ixc(request):
         return _redirect_pagina_automacao("cadastrar_clientes_ixc")
 
     try:
-        output, filename = processar_cadastro_clientes_ixc(arquivo, request.user)
+        execucao_id = (request.POST.get("execucao_id") or "").strip()[:64] or None
+        output, filename, resumo = processar_cadastro_clientes_ixc(
+            arquivo, request.user, execucao_id=execucao_id
+        )
         response = HttpResponse(output.getvalue(), content_type=XLSX_CONTENT_TYPE)
         response["Content-Disposition"] = f"attachment; filename={filename}"
+        response["X-Linhas-No-Arquivo"] = str(resumo["linhas_no_arquivo"])
+        response["X-Linhas-Com-Cliente"] = str(resumo["linhas_com_cliente"])
         return response
+    except PlanilhaCadastroClienteForaDoLimiteError as exc:
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return JsonResponse({"erro": str(exc)}, status=400)
+        messages.error(request, str(exc))
+        return _redirect_pagina_automacao("cadastrar_clientes_ixc")
     except Exception as exc:
         logger.exception("Falha ao processar o cadastro de clientes no IXC.")
         messages.error(request, f"Falha ao processar o cadastro de clientes no IXC: {exc}")
         return _redirect_pagina_automacao("cadastrar_clientes_ixc")
+
+
+@user_passes_test(permissao_automacao("cadastrar_clientes_ixc"))
+@login_required
+def progresso_cadastro_clientes_ixc(request):
+    execucao_id = (request.GET.get("execucao_id") or "").strip()[:64]
+    return JsonResponse(obter_progresso_cadastro_clientes_ixc(execucao_id))
 
 
 @user_passes_test(permissao_automacao("cadastrar_clientes_ixc"))
