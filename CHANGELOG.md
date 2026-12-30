@@ -18,6 +18,7 @@ Alterado:
 Corrigido:
 - quando o IXC nao respondia a consulta de duplicidade, o cliente era tratado como inexistente e podia ser criado repetido; agora a linha vira erro e nada e criado (RN-075)
 - acessar uma pagina sem login ou com a sessao expirada mostrava "403 Forbidden"; agora abre o login e volta para a pagina (RN-076)
+- a lista de tipos de cliente nunca carregava do IXC (nome de recurso errado): a planilha de ajuda vinha sem os IDs e um `Tipo_Cliente_ID` inexistente passava na validacao
 - um ID vazio em uma linha fazia os IDs das outras linhas serem lidos errado (3 virava 30)
 
 ## 2026-12-15 - Cadastro de clientes IXC

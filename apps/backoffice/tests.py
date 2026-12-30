@@ -2197,6 +2197,12 @@ class FluxoCadastroClienteIXCTests(TestCase):
         self.assertIn("Tipo_Assinante_ID", campos)
         self.assertIn(["9", "Orgaos"], [linha[:2] for linha in modelo])
 
+    def test_tipos_de_cliente_usam_o_recurso_que_existe_no_ixc(self):
+        from apps.backoffice import services
+
+        self._validar([_linha_cliente("A", _CNPJS[0])])
+        services.buscar_opcoes_ixc.assert_any_call("tipo_cliente", campo_nome="tipo_cliente")
+
     def test_ajuda_explica_todas_as_situacoes(self):
         from apps.backoffice.ajuda_cadastro_cliente_ixc import ORIENTACOES_CORRECAO
         from apps.backoffice.services import STATUS_PLANILHA

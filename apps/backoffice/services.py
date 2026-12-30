@@ -603,7 +603,7 @@ def validar_planilha_cadastro_clientes_ixc(arquivo, usuario, execucao_id):
         audit_importacao, execucao_id, fase="preparando", total=total_clientes, **resumo
     )
 
-    opcoes_tipo_cliente = buscar_opcoes_ixc("cliente_tipo")
+    opcoes_tipo_cliente = buscar_opcoes_ixc("tipo_cliente", campo_nome="tipo_cliente")
     opcoes_filial = buscar_opcoes_ixc("filial")
     ids_tipo_cliente = {id_ for id_, _ in opcoes_tipo_cliente} or None
     ids_filial = {id_ for id_, _ in opcoes_filial} or None

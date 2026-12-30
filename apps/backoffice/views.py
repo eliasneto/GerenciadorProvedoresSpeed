@@ -680,7 +680,7 @@ def progresso_cadastro_clientes_ixc(request):
 @user_passes_test(permissao_automacao("cadastrar_clientes_ixc"))
 @login_required
 def download_template_cadastro_cliente_ixc(request):
-    opcoes_tipo_cliente = buscar_opcoes_ixc("cliente_tipo")
+    opcoes_tipo_cliente = buscar_opcoes_ixc("tipo_cliente", campo_nome="tipo_cliente")
     opcoes_filial = buscar_opcoes_ixc("filial")
 
     colunas = [
