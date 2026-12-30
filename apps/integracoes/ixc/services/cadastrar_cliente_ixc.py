@@ -1,3 +1,4 @@
+import logging
 import re
 from datetime import datetime
 
@@ -8,8 +9,10 @@ from apps.integracoes.ixc.services.cria_atendimento_ixc import (
     normalizar_id_numerico,
 )
 from apps.integracoes.ixc.client import IXCClient
-from scripts.integracoes.ixc_finalizacao_service import normalizar_texto
+from scripts.integracoes.ixc_finalizacao_service import IXCConsultaIndisponivelError, normalizar_texto
 
+
+logger = logging.getLogger(__name__)
 
 CONFIRMACAO_CADASTRO_VALIDAS = {"SIM", "S", "TRUE", "1", "CONFIRMADO", "CONFIRMAR"}
 
@@ -145,9 +148,16 @@ def _listar_registros(endpoint, qtype, query, limite="10"):
         "sortorder": "desc",
     }
     status_code, body = IXCClient().listar(endpoint, payload)
-    if status_code != 200 or not isinstance(body, dict):
-        return []
+    # O IXC responde "total" mesmo sem achar nada; sem essas chaves a consulta falhou (RN-075).
+    if status_code != 200 or not isinstance(body, dict) or not ({"total", "registros"} & body.keys()):
+        logger.warning("Consulta de %s no IXC falhou: HTTP %s %s", endpoint, status_code, str(body)[:300])
+        motivo = {408: "tempo esgotado", 503: "falha de conexao"}.get(status_code, f"codigo {status_code}")
+        raise IXCConsultaIndisponivelError(f"O IXC nao respondeu a consulta de {endpoint} ({motivo}).")
     return body.get("registros") or []
+
+
+def mensagem_consulta_indisponivel(exc):
+    return f"{exc} Cliente nao cadastrado para evitar duplicidade. Envie a planilha de novo mais tarde."
 
 
 def buscar_cliente_por_cnpj_cpf(cnpj_cpf):
@@ -373,9 +383,13 @@ def validar_linha_pre_envio(linha, ids_tipo_cliente_validos=None, ids_filial_val
     linha = {str(k).replace("﻿", "").strip(): v for k, v in linha.items()}
     erros = []
 
-    for campo in ("Razao_Social", "CNPJ_CPF", "CEP", "Endereco", "Bairro", "Cidade_ID_IXC", "Email", "Telefone", "Tipo_Cliente_ID", "Filial_ID"):
+    for campo in ("Razao_Social", "CNPJ_CPF", "CEP", "Endereco", "Bairro", "Cidade_ID_IXC", "Email", "Telefone", "Tipo_Cliente_ID", "Tipo_Assinante_ID", "Filial_ID"):
         if not limpar_texto(linha.get(campo)):
             erros.append(f"{campo} e obrigatorio e nao foi informado.")
+
+    for campo in ("CNPJ_CPF", "Tipo_Cliente_ID", "Tipo_Assinante_ID", "Filial_ID"):
+        if limpar_texto(linha.get(campo)) and not somente_digitos(linha.get(campo)):
+            erros.append(f"{campo} '{limpar_texto(linha.get(campo))}' invalido. Informe apenas numeros.")
 
     confirmado, erro_conf = normalizar_confirmacao_cadastro(linha.get("Confirmar_Cadastro"))
     if not confirmado:
@@ -475,13 +489,19 @@ def executar_cadastro_cliente_ixc(dados, usuario_sistema=None):
             "",
         )
 
-    cidade_id_ixc, uf_id_ixc, erro_cidade = resolver_cidade_ixc(linha.get("Cidade_ID_IXC"))
+    try:
+        cidade_id_ixc, uf_id_ixc, erro_cidade = resolver_cidade_ixc(linha.get("Cidade_ID_IXC"))
+    except IXCConsultaIndisponivelError as exc:
+        return False, mensagem_consulta_indisponivel(exc), ""
     if erro_cidade:
         return False, erro_cidade, ""
 
     permitir_duplicidade = limpar_texto(linha.get("Permitir_Duplicidade")).upper() in {"SIM", "S", "TRUE", "1"}
     if not permitir_duplicidade:
-        resultado_duplicidade = verificar_duplicidade_ixc(razao_social, documento)
+        try:
+            resultado_duplicidade = verificar_duplicidade_ixc(razao_social, documento)
+        except IXCConsultaIndisponivelError as exc:
+            return False, mensagem_consulta_indisponivel(exc), ""
         if resultado_duplicidade:
             mensagem, cliente_ixc_id = resultado_duplicidade
             return False, mensagem, cliente_ixc_id
@@ -521,9 +541,12 @@ def executar_cadastro_cliente_ixc(dados, usuario_sistema=None):
     if isinstance(body, dict):
         cliente_ixc_id = limpar_texto(body.get("id"))
 
+    situacao_incerta = ""
     if not cliente_ixc_id:
-        cliente_criado = buscar_cliente_por_cnpj_cpf(documento)
-        cliente_ixc_id = limpar_texto(cliente_criado.get("id"))
+        try:
+            cliente_ixc_id = limpar_texto(buscar_cliente_por_cnpj_cpf(documento).get("id"))
+        except IXCConsultaIndisponivelError:
+            situacao_incerta = " Nao foi possivel confirmar se o cliente chegou a ser criado: confira no IXC."
 
     sucesso = (
         status_code in (200, 201)
@@ -544,4 +567,4 @@ def executar_cadastro_cliente_ixc(dados, usuario_sistema=None):
     if not mensagem:
         mensagem = f"IXC retornou HTTP {status_code} ao tentar cadastrar o cliente."
 
-    return False, f"Nao foi possivel cadastrar {razao_social} no IXC. {mensagem}", cliente_ixc_id
+    return False, f"Nao foi possivel cadastrar {razao_social} no IXC. {mensagem}{situacao_incerta}", cliente_ixc_id

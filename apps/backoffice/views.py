@@ -11,16 +11,24 @@ from django.core.paginator import Paginator
 from django.db.models import Sum
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
+from django.views.decorators.http import require_GET, require_POST
 
 from apps.core.integration_audit import registrar_auditoria_integracao
+from apps.backoffice.ajuda_cadastro_cliente_ixc import escrever_aba_ajuda
 from apps.backoffice.services import (
     CADASTRO_CLIENTE_IXC_INTEGRATION,
+    DECISAO_CADASTRAR,
+    DECISAO_NAO_CADASTRAR,
+    DecisaoCadastroClienteError,
     PlanilhaCadastroClienteForaDoLimiteError,
     buscar_opcoes_ixc,
+    cadastrar_clientes_validados_ixc,
+    gerar_planilha_resultado_cadastro_clientes_ixc,
     obter_progresso_cadastro_clientes_ixc,
     processar_atendimento_import,
-    processar_cadastro_clientes_ixc,
     processar_cotacao_import,
+    registrar_decisao_cadastro_clientes_ixc,
+    validar_planilha_cadastro_clientes_ixc,
 )
 from apps.core.models import AutomacaoMenu, IntegrationAudit
 from apps.core.automacoes_registry import automacoes_do_menu, permissao_automacao, redirect_kwargs_pagina_automacao
@@ -598,24 +606,67 @@ def cadastrar_clientes_ixc(request):
         messages.error(request, "Selecione uma planilha para processar o cadastro de clientes no IXC.")
         return _redirect_pagina_automacao("cadastrar_clientes_ixc")
 
+    execucao_id = _execucao_id(request.POST)
+    if not execucao_id:
+        return JsonResponse({"erro": "Atualize a pagina e envie a planilha novamente."}, status=400)
+
     try:
-        execucao_id = (request.POST.get("execucao_id") or "").strip()[:64] or None
-        output, filename, resumo = processar_cadastro_clientes_ixc(
-            arquivo, request.user, execucao_id=execucao_id
+        contadores = validar_planilha_cadastro_clientes_ixc(arquivo, request.user, execucao_id)
+    except (PlanilhaCadastroClienteForaDoLimiteError, DecisaoCadastroClienteError) as exc:
+        return JsonResponse({"erro": str(exc)}, status=400)
+    except Exception:
+        logger.exception("Falha ao validar a planilha de clientes do IXC.")
+        return JsonResponse(
+            {"erro": "Falha ao validar a planilha. Nada foi cadastrado no IXC. Confira o arquivo e tente de novo."},
+            status=500,
         )
-        response = HttpResponse(output.getvalue(), content_type=XLSX_CONTENT_TYPE)
-        response["Content-Disposition"] = f"attachment; filename={filename}"
-        response["X-Linhas-No-Arquivo"] = str(resumo["linhas_no_arquivo"])
-        response["X-Linhas-Com-Cliente"] = str(resumo["linhas_com_cliente"])
-        return response
-    except PlanilhaCadastroClienteForaDoLimiteError as exc:
-        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
-            return JsonResponse({"erro": str(exc)}, status=400)
+    return JsonResponse({"status": "aguardando_decisao", **contadores})
+
+
+def _execucao_id(dados):
+    return (dados.get("execucao_id") or "").strip()[:64]
+
+
+def _resposta_planilha_resultado(execucao_id, usuario):
+    output, filename = gerar_planilha_resultado_cadastro_clientes_ixc(execucao_id, usuario)
+    response = HttpResponse(output.getvalue(), content_type=XLSX_CONTENT_TYPE)
+    response["Content-Disposition"] = f"attachment; filename={filename}"
+    return response
+
+
+@user_passes_test(permissao_automacao("cadastrar_clientes_ixc"))
+@login_required
+@require_POST
+def decidir_cadastro_clientes_ixc(request):
+    """Resposta do usuario apos a validacao: cadastrar as linhas prontas ou so baixar a planilha."""
+    execucao_id = _execucao_id(request.POST)
+    decisao = request.POST.get("decisao")
+    try:
+        if decisao == DECISAO_CADASTRAR:
+            cadastrar_clientes_validados_ixc(execucao_id, request.user)
+        elif decisao == DECISAO_NAO_CADASTRAR:
+            registrar_decisao_cadastro_clientes_ixc(execucao_id, request.user, decisao)
+        else:
+            return JsonResponse({"erro": "Decisao invalida."}, status=400)
+        return _resposta_planilha_resultado(execucao_id, request.user)
+    except DecisaoCadastroClienteError as exc:
+        return JsonResponse({"erro": str(exc)}, status=409)
+    except Exception:
+        logger.exception("Falha ao concluir o cadastro de clientes no IXC.")
+        return JsonResponse(
+            {"erro": "O processamento foi interrompido. Baixe a planilha de resultado para ver o que ja foi cadastrado."},
+            status=500,
+        )
+
+
+@user_passes_test(permissao_automacao("cadastrar_clientes_ixc"))
+@login_required
+@require_GET
+def baixar_resultado_cadastro_clientes_ixc(request):
+    try:
+        return _resposta_planilha_resultado(_execucao_id(request.GET), request.user)
+    except DecisaoCadastroClienteError as exc:
         messages.error(request, str(exc))
-        return _redirect_pagina_automacao("cadastrar_clientes_ixc")
-    except Exception as exc:
-        logger.exception("Falha ao processar o cadastro de clientes no IXC.")
-        messages.error(request, f"Falha ao processar o cadastro de clientes no IXC: {exc}")
         return _redirect_pagina_automacao("cadastrar_clientes_ixc")
 
 
@@ -671,40 +722,10 @@ def download_template_cadastro_cliente_ixc(request):
         "Email",
         "Telefone",
         "Tipo_Cliente_ID",
+        "Tipo_Assinante_ID",
         "Filial_ID",
         "Confirmar_Cadastro",
     }
-    instrucoes_campos = [
-        {"Campo": "Razao_Social", "Descricao": "Nome ou razao social que sera cadastrado no cliente do IXC.", "Tipo de dado": "Texto", "Obrigatorio?": "Sim", "Regras / Exemplo": "Ex.: CLIENTE TESTE LTDA"},
-        {"Campo": "CNPJ_CPF", "Descricao": "Documento principal do cliente. O sistema usa para evitar duplicidade.", "Tipo de dado": "Texto numerico", "Obrigatorio?": "Sim", "Regras / Exemplo": "Aceita CPF ou CNPJ, com ou sem mascara. Ex.: 12345678000199"},
-        {"Campo": "Nome_Fantasia", "Descricao": "Nome fantasia do cliente no IXC.", "Tipo de dado": "Texto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Ex.: CLIENTE TESTE"},
-        {"Campo": "Tipo_Pessoa", "Descricao": "Tipo de pessoa do cadastro.", "Tipo de dado": "Texto curto", "Obrigatorio?": "Nao na planilha / Sim no IXC", "Regras / Exemplo": "Use F/PF para fisica ou J/PJ para juridica. Se vazio, a automacao infere pelo documento antes de enviar."},
-        {"Campo": "IE_RG", "Descricao": "Inscricao estadual ou RG do cliente.", "Tipo de dado": "Texto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Pode informar ISENTO quando aplicavel."},
-        {"Campo": "Contribuinte_ICMS", "Descricao": "Indica se o cliente e contribuinte de ICMS.", "Tipo de dado": "Texto curto", "Obrigatorio?": "Nao na planilha / Sim no IXC", "Regras / Exemplo": "Use N para nao contribuinte, S para contribuinte ou I para isento. Se vazio, a automacao infere o valor antes de enviar."},
-        {"Campo": "Tipo_Cliente_Fiscal", "Descricao": "Tipo de cliente fiscal do IXC, enviado pela API como iss_classificacao_padrao.", "Tipo de dado": "Numero inteiro", "Obrigatorio?": "Nao na planilha / Sim no IXC", "Regras / Exemplo": "01=Comercial | 02=Industrial | 03=Prestacao de Servicos | 04=Produtor Rural | 05=Simples Nacional | 99=Outros. Se vazio, a automacao envia 99."},
-        {"Campo": "Tipo_Localidade", "Descricao": "Tipo de localidade do endereco do cliente no IXC.", "Tipo de dado": "Texto curto", "Obrigatorio?": "Nao na planilha / Sim no IXC", "Regras / Exemplo": "Use U para Urbano ou R para Rural. Nao coloque UF/estado aqui. Se vazio ou valor invalido, a automacao envia U."},
-        {"Campo": "CEP", "Descricao": "CEP do endereco principal do cliente.", "Tipo de dado": "Texto numerico", "Obrigatorio?": "Sim", "Regras / Exemplo": "Aceita com ou sem mascara. Ex.: 60000-000"},
-        {"Campo": "Endereco", "Descricao": "Logradouro do endereco principal.", "Tipo de dado": "Texto", "Obrigatorio?": "Sim", "Regras / Exemplo": "Ex.: RUA EXEMPLO"},
-        {"Campo": "Numero", "Descricao": "Numero do endereco principal.", "Tipo de dado": "Texto", "Obrigatorio?": "Nao na planilha / Sim no IXC", "Regras / Exemplo": "Use somente numeros ou SN para sem numero. Se vazio, a automacao envia SN."},
-        {"Campo": "Bairro", "Descricao": "Bairro do endereco principal.", "Tipo de dado": "Texto", "Obrigatorio?": "Sim", "Regras / Exemplo": "Ex.: CENTRO"},
-        {"Campo": "Cidade_ID_IXC", "Descricao": "ID numerico da cidade cadastrada no IXC.", "Tipo de dado": "Numero inteiro", "Obrigatorio?": "Sim", "Regras / Exemplo": "Use apenas o ID numerico da cidade no IXC. Ex.: 887"},
-        {"Campo": "Complemento", "Descricao": "Complemento do endereco principal.", "Tipo de dado": "Texto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Ex.: SALA 02"},
-        {"Campo": "Referencia", "Descricao": "Referencia adicional do endereco.", "Tipo de dado": "Texto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Ex.: PROXIMO AO SUPERMERCADO"},
-        {"Campo": "Contato_Nome", "Descricao": "Nome do contato principal do cliente.", "Tipo de dado": "Texto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Ex.: JOAO SILVA"},
-        {"Campo": "Email", "Descricao": "E-mail principal do cliente.", "Tipo de dado": "Texto", "Obrigatorio?": "Sim", "Regras / Exemplo": "Ex.: contato@cliente.com.br"},
-        {"Campo": "Telefone", "Descricao": "Telefone principal do cliente.", "Tipo de dado": "Texto numerico", "Obrigatorio?": "Sim", "Regras / Exemplo": "Aceita com ou sem mascara. Ex.: 85999999999"},
-        {"Campo": "Tipo_Cliente_ID", "Descricao": "ID do tipo de cliente ja cadastrado no IXC.", "Tipo de dado": "Numero inteiro", "Obrigatorio?": "Sim", "Regras / Exemplo": ("Opcoes disponiveis: " + (", ".join(f"{id_} = {nome}" for id_, nome in opcoes_tipo_cliente) if opcoes_tipo_cliente else "consulte a aba Instrucoes_Ajuda") + ". Use apenas o ID numerico.")},
-        {"Campo": "Tipo_Assinante_ID", "Descricao": "ID do tipo de assinante no IXC.", "Tipo de dado": "Numero inteiro", "Obrigatorio?": "Nao na planilha / Sim no IXC", "Regras / Exemplo": "Legenda comum: 1 Comercial/Industrial, 2 Poder Publico, 3 Residencial/Pessoa Fisica, 4 Publico, 5 Semi-Publico, 6 Outros. Se vazio, a automacao envia 3."},
-        {"Campo": "Filial_ID", "Descricao": "ID da filial do IXC associada ao cliente.", "Tipo de dado": "Numero inteiro", "Obrigatorio?": "Sim", "Regras / Exemplo": ("Opcoes disponiveis: " + (", ".join(f"{id_} = {nome}" for id_, nome in opcoes_filial) if opcoes_filial else "consulte a aba Instrucoes_Ajuda") + ". Use apenas o ID numerico.")},
-        {"Campo": "Vendedor_ID", "Descricao": "ID do vendedor/responsavel no IXC.", "Tipo de dado": "Numero inteiro", "Obrigatorio?": "Nao", "Regras / Exemplo": "Use apenas o ID numerico do IXC."},
-        {"Campo": "Observacao", "Descricao": "Observacao administrativa enviada para o cadastro do cliente.", "Tipo de dado": "Texto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Campo livre para observacoes internas."},
-        {"Campo": "Ativo", "Descricao": "Define se o cliente sera criado como ativo ou inativo.", "Tipo de dado": "Texto curto", "Obrigatorio?": "Nao na planilha / Sim no IXC", "Regras / Exemplo": "Aceita S ou N. Se vazio, a automacao assume S antes de enviar."},
-        {"Campo": "Permitir_Duplicidade", "Descricao": "Permite cadastrar o cliente mesmo que ja exista outro com o mesmo CNPJ/CPF no IXC.", "Tipo de dado": "Texto curto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Use Sim para ignorar a verificacao de duplicidade e forcar o cadastro. Se vazio ou Nao, o sistema bloqueia o cadastro se ja houver cliente com o mesmo CNPJ/CPF ou razao social."},
-        {"Campo": "Prospeccao", "Descricao": "Indica se o cliente deve ser marcado como prospeccao na aba CRM do IXC.", "Tipo de dado": "Texto curto", "Obrigatorio?": "Nao", "Regras / Exemplo": "Use Sim ou S para marcar como prospeccao, Nao ou N para nao marcar. Se vazio, o campo nao e enviado ao IXC."},
-        {"Campo": "Confirmar_Cadastro", "Descricao": "Confirmacao explicita para autorizar o cadastro em massa.", "Tipo de dado": "Texto curto", "Obrigatorio?": "Sim", "Regras / Exemplo": "Digite exatamente SIM."},
-    ]
-    instrucoes = pd.DataFrame(instrucoes_campos)
-
     output = BytesIO()
     with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
         df_modelo = pd.DataFrame(
@@ -742,11 +763,9 @@ def download_template_cadastro_cliente_ixc(request):
             columns=colunas,
         )
         df_modelo.to_excel(writer, index=False, sheet_name="Modelo_Cadastro_Cliente_IXC")
-        instrucoes.to_excel(writer, index=False, sheet_name="Instrucoes_Ajuda")
 
         workbook = writer.book
         worksheet = writer.sheets["Modelo_Cadastro_Cliente_IXC"]
-        worksheet_ajuda = writer.sheets["Instrucoes_Ajuda"]
         header_format = workbook.add_format({"bg_color": "#DCFCE7", "border": 1})
         header_plain_format = workbook.add_format({"bold": True, "bg_color": "#DCFCE7", "border": 1})
         header_text_format = workbook.add_format({"bold": True})
@@ -766,33 +785,7 @@ def download_template_cadastro_cliente_ixc(request):
             formato = integer_format if value in {"Cidade_ID_IXC", "Tipo_Cliente_ID", "Tipo_Assinante_ID", "Filial_ID", "Vendedor_ID"} else None
             worksheet.set_column(col_num, col_num, largura, formato)
 
-        larguras_ajuda = [24, 40, 18, 16, 55]
-        for col_num, largura in enumerate(larguras_ajuda):
-            worksheet_ajuda.set_column(col_num, col_num, largura)
-
-        secao_titulo_format = workbook.add_format({"bold": True, "bg_color": "#1E3A5F", "font_color": "#FFFFFF", "border": 1})
-        secao_header_format = workbook.add_format({"bold": True, "bg_color": "#DCFCE7", "border": 1})
-        secao_cell_format = workbook.add_format({"border": 1})
-
-        linha_ref = len(instrucoes_campos) + 1
-        for titulo, opcoes in [
-            ("Opcoes disponiveis: Tipo_Cliente_ID", opcoes_tipo_cliente),
-            ("Opcoes disponiveis: Filial_ID", opcoes_filial),
-        ]:
-            worksheet_ajuda.merge_range(linha_ref, 0, linha_ref, 1, titulo, secao_titulo_format)
-            linha_ref += 1
-            worksheet_ajuda.write(linha_ref, 0, "ID", secao_header_format)
-            worksheet_ajuda.write(linha_ref, 1, "Nome", secao_header_format)
-            linha_ref += 1
-            if opcoes:
-                for id_val, nome_val in opcoes:
-                    worksheet_ajuda.write(linha_ref, 0, id_val, secao_cell_format)
-                    worksheet_ajuda.write(linha_ref, 1, nome_val, secao_cell_format)
-                    linha_ref += 1
-            else:
-                worksheet_ajuda.merge_range(linha_ref, 0, linha_ref, 1, "Nao foi possivel carregar as opcoes do IXC. Consulte o sistema.", secao_cell_format)
-                linha_ref += 1
-            linha_ref += 1
+        escrever_aba_ajuda(workbook, opcoes_tipo_cliente, opcoes_filial)
 
         worksheet.data_validation(1, 6, 5000, 6, {"validate": "list", "source": ["01", "02", "03", "04", "05", "99"], "ignore_blank": True, "input_title": "Tipo_Cliente_Fiscal", "input_message": "01=Comercial 02=Industrial 03=Servicos 04=Prod.Rural 05=Simples 99=Outros"})
         worksheet.data_validation(1, 7, 5000, 7, {"validate": "list", "source": ["U", "R"], "ignore_blank": True, "input_title": "Tipo_Localidade", "input_message": "Use U para Urbano ou R para Rural.", "error_title": "Valor invalido", "error_message": "Tipo_Localidade deve ser U (Urbano) ou R (Rural)."})

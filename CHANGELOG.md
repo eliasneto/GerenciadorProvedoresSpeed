@@ -2,6 +2,24 @@
 
 Este arquivo registra as versoes publicadas do sistema e os principais itens adicionados ou alterados em cada release.
 
+## 2026-12-30 - Cadastro de clientes IXC: confirmacao e cadastro parcial
+
+Adicionado:
+- depois da validacao a tela pergunta se deve cadastrar os clientes prontos ou so baixar a planilha; nada e criado no IXC sem essa confirmacao
+- planilha unica de resultado com `Status_Cadastro`, `Motivo` e `ID_IXC`; pode ser corrigida e reenviada, porque os ja cadastrados sao ignorados
+- na planilha de resultado, a celula com problema e o titulo da coluna vem em vermelho (vazia: so o fundo); documento de cliente ja existente vem em amarelo
+- aba `Instrucoes_Ajuda` tambem na planilha de resultado, com o passo a passo para corrigir e reenviar
+- link para baixar o resultado de novo, util quando a conexao cai durante o cadastro
+
+Alterado:
+- uma linha com erro nao impede mais o cadastro das demais (RN-074)
+- `Tipo_Assinante_ID` passa a ser cobrado na validacao, assim como a existencia da cidade no IXC; antes so falhavam no envio
+
+Corrigido:
+- quando o IXC nao respondia a consulta de duplicidade, o cliente era tratado como inexistente e podia ser criado repetido; agora a linha vira erro e nada e criado (RN-075)
+- acessar uma pagina sem login ou com a sessao expirada mostrava "403 Forbidden"; agora abre o login e volta para a pagina (RN-076)
+- um ID vazio em uma linha fazia os IDs das outras linhas serem lidos errado (3 virava 30)
+
 ## 2026-12-15 - Cadastro de clientes IXC
 
 Corrigido:

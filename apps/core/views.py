@@ -1,9 +1,11 @@
 import csv
 import logging
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.views import redirect_to_login
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
@@ -11,6 +13,8 @@ from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.defaults import permission_denied
 from urllib.parse import urlparse, urlencode
 
 from . import services
@@ -308,3 +312,22 @@ def timeline_global(request, app_label, model_name, object_id):
         'data_fim': periodo['data_fim_str'],
         'filtro_personalizado': periodo['filtro_personalizado'],
     })
+
+
+def acesso_negado(request, exception=None):
+    """handler403: sem login (ou sessao expirada) vai para o login; logado sem permissao ve o 403."""
+    if request.user.is_authenticated:
+        return permission_denied(request, exception)
+
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return JsonResponse({"erro": "Sua sessao expirou. Atualize a pagina e entre novamente."}, status=403)
+    if "text/html" not in request.headers.get("Accept", ""):
+        return permission_denied(request, exception)
+
+    # Apos o login so da para voltar a uma pagina (GET): em envio de formulario, volta a tela dele.
+    destino = request.get_full_path()
+    if request.method not in ("GET", "HEAD"):
+        destino = request.headers.get("Referer", "")
+        if not url_has_allowed_host_and_scheme(destino, {request.get_host()}, request.is_secure()):
+            return redirect(settings.LOGIN_URL)
+    return redirect_to_login(destino)

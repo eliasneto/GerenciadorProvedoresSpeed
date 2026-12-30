@@ -140,6 +140,8 @@ _Ultima atualizacao: 2026-09-10_
 **Status:** Ativa
 
 ### RN-016 - Validacao previa do Cadastro de Cliente IXC detecta CNPJ/CPF duplicado antes do envio
+> **Atualizada pela RN-074 (2026-12-30):** a deteccao de duplicidade continua igual, mas um erro nao reprova mais a planilha inteira; o usuario decide se cadastra as linhas sem erro.
+
 **Descricao:** Na validacao "tudo ou nada" que roda antes do envio ao IXC (fase 1 de `cadastrar_clientes_ixc`), a planilha passa a ser verificada quanto a CNPJ/CPF duplicado em duas frentes: (1) duplicidade DENTRO da propria planilha (mesmo CNPJ/CPF em mais de uma linha do arquivo importado); e (2) duplicidade contra cliente ja cadastrado no IXC (mesma checagem que hoje so roda em `executar_cadastro_cliente_ixc` na hora do envio — RN-015). Qualquer linha com CNPJ/CPF duplicado (interno ou contra o IXC) reprova a validacao da planilha inteira, seguindo o padrao "tudo ou nada" ja usado para os demais erros, a menos que a linha tenha `Permitir_Duplicidade = Sim`.
 **Contexto:** Usuario percebeu, ao revisar o `log_integracao_274`, que o mesmo CNPJ aparecia repetido em varias linhas da planilha enviada, e que o erro de "cliente ja existente" (RN-015) so era descoberto depois do envio, linha a linha. Confirmado pelo usuario em 2026-07-24 que a validacao previa deve antecipar os dois casos (duplicidade interna da planilha e duplicidade contra o IXC), reprovando a planilha inteira ate que o operador resolva ou confirme `Permitir_Duplicidade = Sim` nas linhas afetadas. Usuario tambem confirmou que a validacao previa deve consultar o IXC (uma chamada por linha), mesmo que isso deixe a validacao mais lenta.
 **Criterios:**
@@ -989,9 +991,50 @@ O backup e do banco MySQL de origem do DashboardEACE (Jira mirror), consumido pe
 **Features relacionadas:** PO-092, RN-072, RN-014.
 **Status:** Ativa
 
+### RN-074 - Cadastro de Cliente IXC pergunta antes de criar e aceita cadastro parcial
+**Descricao:** A validacao do Cadastro de Cliente IXC nunca cria clientes. Ao terminar, a tela mostra quantas linhas estao prontas, com erro, ja existentes no IXC e ja cadastradas em envio anterior, e o usuario escolhe entre cadastrar somente as prontas ou apenas baixar a planilha. Nos dois casos o sistema devolve uma planilha unica com todas as linhas.
+**Contexto:** Em 29/12/2026 uma planilha de 163 clientes foi recusada por causa de 32 linhas (clientes ja existentes) e as outras 131 apareceram como "OK", o que foi entendido como cliente criado. O usuario pediu em 30/12/2026 para poder autorizar as linhas sem erro.
+**Criterios:**
+- nenhum cliente e criado sem a escolha explicita do usuario, mesmo quando a planilha nao tem erro;
+- a planilha devolvida traz `Status_Cadastro` (`CADASTRADO`, `ERRO: CORRIGIR`, `JÁ EXISTE NO IXC` ou `PRONTO: NÃO CADASTRADO`), `Motivo` e `ID_IXC`;
+- na planilha devolvida, a celula com problema e o titulo da coluna vem em vermelho, mantendo o valor informado; o campo que identificou um cliente ja existente vem em amarelo;
+- a planilha devolvida traz a aba `Instrucoes_Ajuda`, igual a da planilha modelo, com o passo a passo de correcao no topo;
+- a mesma planilha pode ser corrigida e reenviada: linhas com `CADASTRADO` sao ignoradas;
+- CNPJ/CPF repetido na planilha marca todas as linhas envolvidas como erro (RN-016);
+- a validacao cobra tudo o que o envio exige, inclusive `Tipo_Assinante_ID` e a existencia da cidade no IXC;
+- cada validacao aceita uma unica decisao, e so do usuario que enviou a planilha; ficam registrados quem decidiu, quando e o que;
+- o resultado e gravado linha a linha, e a planilha pode ser baixada de novo se a conexao cair.
+**Excecoes:** planilha acima do limite de clientes continua recusada antes da validacao.
+**Impacto tecnico:** `validar_planilha_cadastro_clientes_ixc`, `cadastrar_clientes_validados_ixc` e `gerar_planilha_resultado_cadastro_clientes_ixc` (`apps/backoffice/services.py`).
+**Features relacionadas:** RN-015, RN-016.
+**Status:** Ativa
+
+### RN-075 - IXC sem resposta nunca significa "cliente nao existe" no Cadastro de Cliente IXC
+**Descricao:** Se a consulta de duplicidade ou de cidade falhar (timeout, erro de rede, HTTP diferente de 200 ou resposta invalida), a linha recebe erro e o cliente nao e criado.
+**Contexto:** A falha era lida como resultado vazio e o cliente podia ser cadastrado repetido. Correcao aprovada pelo usuario em 30/12/2026, no mesmo principio da RN-072.
+**Criterios:**
+- vale na validacao e tambem no envio;
+- se a falha ocorrer depois da tentativa de criacao, a mensagem pede para conferir o cliente no IXC.
+**Excecoes:** linhas com `Permitir_Duplicidade = Sim` nao fazem a consulta de duplicidade.
+**Impacto tecnico:** `_listar_registros` (`apps/integracoes/ixc/services/cadastrar_cliente_ixc.py`).
+**Features relacionadas:** RN-015, RN-072, RN-074.
+**Status:** Ativa
+
+### RN-076 - Acesso sem login leva a tela de login
+**Descricao:** Quem abre uma pagina restrita sem estar logado, ou com a sessao expirada, vai para o login e volta a pagina depois de entrar. O 403 fica para quem esta logado e nao tem permissao.
+**Contexto:** O usuario recebeu "403 Forbidden" ao abrir a tela sem login e aprovou a correcao em 30/12/2026.
+**Criterios:**
+- em envio de formulario, o retorno e para a tela de origem, nunca para outro site;
+- chamadas feitas pela propria tela continuam recebendo 403, com aviso de sessao expirada.
+**Excecoes:** nenhuma conhecida.
+**Impacto tecnico:** `handler403` (`config/urls.py`) e `acesso_negado` (`apps/core/views.py`).
+**Status:** Ativa
+
 ## Historico de Alteracoes
 | Data | Regra | Alteracao |
 |---|---|---|
+| 2026-12-30 | RN-075 e RN-076 criadas | Usuario aprovou tratar IXC sem resposta como erro no cadastro de clientes e levar acesso sem login para a tela de login |
+| 2026-12-30 | RN-074 criada; RN-016 atualizada | Usuario pediu para autorizar o cadastro das linhas sem erro no Cadastro de Cliente IXC, em vez de recusar a planilha inteira, com uma planilha unica de resultado |
 | 2026-09-10 | RN-073 criada; PO-092 | Dev corrigiu a automacao de Resolucao de O.S., que falhava 100% das linhas desde 28/08 em determinados arquivos: `buscar_os_atendimento_ixc` testava 3 `qtype` invalidos contra `su_oss_chamado` (so "id_ticket" e valido), e o `qtype` invalido abortava a busca mesmo quando "id_ticket" ja tinha achado a O.S. Regra registrada pelo Orquestrador a pedido do Dev (pendencia da PO-092) |
 | 2026-09-10 | RN-008 atualizada; PO-091 | Dev implementou aceitacao de anexo em Excel (.xlsx/.xls) e CSV, alem de PDF, na resolucao de O.S. em massa (endpoint do IXC ja era generico quanto a tipo de arquivo). Regra atualizada pelo Orquestrador a pedido do Dev (pendencia da PO-091) |
 | 2026-09-10 | RN-072 criada; PO-090 | Dev corrigiu mensagem enganosa de atendimento/O.S. "nao encontrado" quando a causa real era falha de comunicacao com o IXC (relatado em 28/08). Regra registrada pelo Orquestrador a pedido do Dev (pendencia da PO-090, proposta havia ficado sem registro formal) |

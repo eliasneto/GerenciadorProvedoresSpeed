@@ -21,6 +21,9 @@
             Razao_Social, CNPJ_CPF e confirmacao obrigatorios.
         </p>
         <p class="mt-1 text-[10px] font-bold uppercase tracking-widest text-gray-400">
+            Nada e cadastrado antes da sua confirmacao.
+        </p>
+        <p class="mt-1 text-[10px] font-bold uppercase tracking-widest text-gray-400">
             Maximo de 2.000 clientes por planilha (linhas vazias sao ignoradas).
         </p>
     </div>
@@ -69,6 +72,25 @@
             <p id="linhasIgnoradasCadastroCliente" class="hidden text-[10px] font-bold uppercase tracking-widest text-gray-400"></p>
         </div>
 
+        <div id="areaDecisaoCadastroCliente" class="hidden mt-4 bg-gray-50 border border-gray-200 rounded-2xl p-4 text-left space-y-4">
+            <div>
+                <p id="tituloDecisaoCadastroCliente" class="text-sm font-black text-gray-900"></p>
+                <p class="mt-1 text-xs font-bold text-gray-600">Nada foi cadastrado no IXC ainda.</p>
+            </div>
+
+            <ul class="space-y-1.5 text-xs font-bold">
+                <li class="flex justify-between gap-3 bg-green-50 text-green-700 border border-green-100 rounded-lg px-3 py-2"><span>Prontos para cadastrar</span> <span id="prontosCadastroCliente" class="tabular-nums">0</span></li>
+                <li class="flex justify-between gap-3 bg-red-50 text-red-700 border border-red-100 rounded-lg px-3 py-2"><span>Com erro para corrigir</span> <span id="comErroCadastroCliente" class="tabular-nums">0</span></li>
+                <li id="itemExistentesCadastroCliente" class="flex justify-between gap-3 bg-amber-50 text-amber-800 border border-amber-100 rounded-lg px-3 py-2"><span>Ja existem no IXC</span> <span id="existentesCadastroCliente" class="tabular-nums">0</span></li>
+                <li id="itemIgnoradosCadastroCliente" class="flex justify-between gap-3 bg-white text-gray-600 border border-gray-200 rounded-lg px-3 py-2"><span>Cadastrados em envio anterior (ignorados)</span> <span id="ignoradosCadastroCliente" class="tabular-nums">0</span></li>
+            </ul>
+
+            <div class="space-y-2">
+                <button type="button" id="btnConfirmarCadastroCliente" class="w-full bg-ageis-black hover:bg-gray-900 text-ageis-yellow text-xs font-black uppercase tracking-widest py-3 px-4 rounded-xl transition-all"></button>
+                <button type="button" id="btnNaoCadastrarCliente" class="w-full bg-white hover:bg-gray-100 text-gray-900 border border-gray-300 text-xs font-black uppercase tracking-widest py-3 px-4 rounded-xl transition-all"></button>
+            </div>
+        </div>
+
         <div id="areaSucessoCadastroCliente" class="hidden flex items-center justify-center gap-2 mt-4 bg-green-50 border border-green-100 py-3 px-4 rounded-xl">
             <i data-lucide="check-circle" class="w-5 h-5 text-green-500"></i>
             <span class="text-[10px] font-black uppercase tracking-widest text-green-700">Relatorio Baixado!</span>
@@ -78,10 +100,11 @@
         <div id="areaErroCadastroCliente" class="hidden mt-4 bg-red-50 border border-red-100 py-3 px-4 rounded-xl text-left">
             <span id="mensagemErroCadastroCliente" class="text-xs font-bold text-red-700"></span>
         </div>
+        <a id="linkResultadoCadastroCliente" href="#" class="hidden mt-3 block text-center text-xs font-bold text-gray-900 underline">Baixar a planilha de resultado novamente</a>
 
         <button type="submit" id="btnSubmitCadastroCliente" class="w-full bg-ageis-black hover:bg-gray-900 text-ageis-yellow font-black uppercase italic tracking-widest py-4 rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2 group mt-auto">
             <i data-lucide="play" class="w-4 h-4 group-hover:scale-110 transition-transform"></i>
-            Cadastrar Clientes
+            Validar Planilha
         </button>
     </form>
 </div>
@@ -103,6 +126,12 @@
         const resumoLinhasCadastroCliente = document.getElementById('resumoLinhasCadastroCliente');
         const areaErroCadastroCliente = document.getElementById('areaErroCadastroCliente');
         const mensagemErroCadastroCliente = document.getElementById('mensagemErroCadastroCliente');
+        const areaDecisaoCadastroCliente = document.getElementById('areaDecisaoCadastroCliente');
+        const btnConfirmarCadastroCliente = document.getElementById('btnConfirmarCadastroCliente');
+        const btnNaoCadastrarCliente = document.getElementById('btnNaoCadastrarCliente');
+        const linkResultadoCadastroCliente = document.getElementById('linkResultadoCadastroCliente');
+        const decisaoUrlCadastroCliente = "{% url 'backoffice:decidir_cadastro_clientes_ixc' %}";
+        const resultadoUrlCadastroCliente = "{% url 'backoffice:baixar_resultado_cadastro_clientes_ixc' %}";
         const progressoUrlCadastroCliente = "{% url 'backoffice:progresso_cadastro_clientes_ixc' %}";
         const elementos = {
             fase: document.getElementById('faseCadastroCliente'),
@@ -219,88 +248,135 @@
             return () => { clearInterval(relogio); clearInterval(polling); };
         }
 
+        const areasCadastroCliente = [
+            areaLoadingCadastroCliente, areaDecisaoCadastroCliente, areaSucessoCadastroCliente,
+            resumoLinhasCadastroCliente, areaErroCadastroCliente, linkResultadoCadastroCliente,
+            btnSubmitCadastroCliente,
+        ];
+        let execucaoIdAtual = null;
+
+        function mostrarSomente(...visiveis) {
+            areasCadastroCliente.forEach((area) => area.classList.toggle('hidden', !visiveis.includes(area)));
+        }
+
+        function mostrarErro(mensagem, ...outrasAreas) {
+            mensagemErroCadastroCliente.textContent = mensagem;
+            mostrarSomente(areaErroCadastroCliente, btnSubmitCadastroCliente, ...outrasAreas);
+        }
+
+        function mostrarDecisao(resultado) {
+            const prontos = Number(resultado.prontos || 0);
+            document.getElementById('tituloDecisaoCadastroCliente').textContent = `${formatarNumero(resultado.total)} cliente(s) na planilha`;
+            document.getElementById('prontosCadastroCliente').textContent = formatarNumero(prontos);
+            document.getElementById('comErroCadastroCliente').textContent = formatarNumero(resultado.erros);
+            document.getElementById('existentesCadastroCliente').textContent = formatarNumero(resultado.ja_existentes);
+            document.getElementById('ignoradosCadastroCliente').textContent = formatarNumero(resultado.ja_cadastrados);
+            document.getElementById('itemExistentesCadastroCliente').classList.toggle('hidden', !resultado.ja_existentes);
+            document.getElementById('itemIgnoradosCadastroCliente').classList.toggle('hidden', !resultado.ja_cadastrados);
+            btnConfirmarCadastroCliente.textContent = prontos === 1 ? 'Cadastrar o cliente pronto' : `Cadastrar os ${formatarNumero(prontos)} prontos`;
+            btnConfirmarCadastroCliente.classList.toggle('hidden', prontos === 0);
+            btnNaoCadastrarCliente.textContent = prontos === 0 ? 'Baixar a planilha' : 'Nao cadastrar, so baixar a planilha';
+            mostrarSomente(areaDecisaoCadastroCliente);
+        }
+
+        function baixarArquivo(blob, nome) {
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = nome;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            window.URL.revokeObjectURL(url);
+        }
+
         function textoResultadoFinal(resultado) {
             if (!resultado) return '';
-            if (resultado.status === 'recusado') {
-                return `Planilha barrada na validacao: ${formatarNumero(resultado.erros)} cliente(s) com erro e ${formatarNumero(resultado.ok)} OK. Nada foi cadastrado no IXC - corrija as linhas do relatorio e envie de novo.`;
+            if (resultado.status === 'nao_cadastrado') {
+                return 'Nenhum cliente foi cadastrado no IXC neste envio. Corrija as linhas com erro na planilha baixada e envie a mesma planilha de novo.';
             }
             if (resultado.status === 'concluido') {
-                return `Cadastro concluido: ${formatarNumero(resultado.ok)} cliente(s) cadastrado(s) e ${formatarNumero(resultado.erros)} com erro.`;
+                return `${formatarNumero(resultado.ok)} cliente(s) cadastrado(s) no IXC e ${formatarNumero(resultado.erros)} recusado(s) no envio. Para tratar os que faltaram, corrija a planilha baixada e envie de novo: os ja cadastrados sao ignorados.`;
             }
             return '';
         }
 
+        async function lerErro(response, padrao) {
+            const tipo = response.headers.get('Content-Type') || '';
+            return tipo.includes('application/json') ? ((await response.json()).erro || padrao) : padrao;
+        }
+
+        async function decidir(decisao) {
+            const execucaoId = execucaoIdAtual;
+            linkResultadoCadastroCliente.href = `${resultadoUrlCadastroCliente}?execucao_id=${encodeURIComponent(execucaoId)}`;
+            reiniciarPainel();
+            elementos.fase.textContent = decisao === 'cadastrar' ? NOMES_FASE.envio : 'Gerando a planilha...';
+            mostrarSomente(areaLoadingCadastroCliente);
+            const pararAcompanhamento = iniciarAcompanhamento(execucaoId);
+
+            try {
+                const dados = new FormData();
+                dados.append('csrfmiddlewaretoken', formCadastroCliente.querySelector('[name=csrfmiddlewaretoken]').value);
+                dados.append('execucao_id', execucaoId);
+                dados.append('decisao', decisao);
+                const response = await fetch(decisaoUrlCadastroCliente, {
+                    method: 'POST',
+                    body: dados,
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                });
+                const tipoResposta = response.headers.get('Content-Type') || '';
+                if (!response.ok || !tipoResposta.includes('spreadsheetml')) {
+                    mostrarErro(await lerErro(response, 'Nao foi possivel concluir. Baixe a planilha de resultado para ver o que foi cadastrado.'), linkResultadoCadastroCliente);
+                    return;
+                }
+
+                const nome = /filename=([^;]+)/.exec(response.headers.get('Content-Disposition') || '');
+                baixarArquivo(await response.blob(), nome ? nome[1] : 'Resultado_Cadastro_Clientes_IXC.xlsx');
+
+                let resultado = null;
+                try { resultado = await consultarProgresso(execucaoId); } catch (erroFinal) { /* resumo opcional */ }
+                resumoLinhasCadastroCliente.textContent = textoResultadoFinal(resultado);
+                formCadastroCliente.reset();
+                document.getElementById('nome_arquivo_cadastro_cliente').textContent = 'Nenhum arquivo...';
+                mostrarSomente(areaSucessoCadastroCliente, resumoLinhasCadastroCliente, linkResultadoCadastroCliente, btnSubmitCadastroCliente);
+            } catch (error) {
+                mostrarErro('A conexao caiu, mas o cadastro pode continuar no servidor. Aguarde alguns minutos e baixe a planilha de resultado antes de enviar de novo.', linkResultadoCadastroCliente);
+            } finally {
+                pararAcompanhamento();
+            }
+        }
+
         if (formCadastroCliente && arquivoInputCadastroCliente && btnSubmitCadastroCliente) {
+            btnConfirmarCadastroCliente.addEventListener('click', () => decidir('cadastrar'));
+            btnNaoCadastrarCliente.addEventListener('click', () => decidir('nao_cadastrar'));
+
             formCadastroCliente.addEventListener('submit', async function (e) {
                 e.preventDefault();
                 if (arquivoInputCadastroCliente.files.length === 0) return;
 
-                btnSubmitCadastroCliente.classList.add('hidden');
-                areaSucessoCadastroCliente.classList.add('hidden');
-                resumoLinhasCadastroCliente.classList.add('hidden');
-                areaErroCadastroCliente.classList.add('hidden');
                 reiniciarPainel();
-                areaLoadingCadastroCliente.classList.remove('hidden');
-
-                const execucaoId = gerarExecucaoId();
-                const pararAcompanhamento = iniciarAcompanhamento(execucaoId);
+                mostrarSomente(areaLoadingCadastroCliente);
+                execucaoIdAtual = gerarExecucaoId();
+                const pararAcompanhamento = iniciarAcompanhamento(execucaoIdAtual);
 
                 try {
                     const formData = new FormData(formCadastroCliente);
-                    formData.append('execucao_id', execucaoId);
+                    formData.append('execucao_id', execucaoIdAtual);
                     const response = await fetch(formCadastroCliente.action, {
                         method: 'POST',
                         body: formData,
                         headers: { 'X-Requested-With': 'XMLHttpRequest' }
                     });
-                    pararAcompanhamento();
-
                     const tipoResposta = response.headers.get('Content-Type') || '';
-                    if (!response.ok && tipoResposta.includes('application/json')) {
-                        const dados = await response.json();
-                        mensagemErroCadastroCliente.textContent = dados.erro || 'Planilha recusada.';
-                        areaLoadingCadastroCliente.classList.add('hidden');
-                        areaErroCadastroCliente.classList.remove('hidden');
-                        btnSubmitCadastroCliente.classList.remove('hidden');
+                    if (!response.ok || !tipoResposta.includes('application/json')) {
+                        mostrarErro(await lerErro(response, 'Falha ao validar a planilha. Nada foi cadastrado no IXC. Atualize a pagina e tente de novo.'));
                         return;
                     }
-
-                    if (response.ok && tipoResposta.includes('spreadsheetml')) {
-                        const blob = await response.blob();
-                        const url = window.URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = 'Relatorio_Cadastro_Clientes_IXC.xlsx';
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
-                        window.URL.revokeObjectURL(url);
-
-                        let resultado = null;
-                        try { resultado = await consultarProgresso(execucaoId); } catch (erroFinal) { /* resumo opcional */ }
-                        const resumo = textoResultadoFinal(resultado);
-                        if (resumo) {
-                            resumoLinhasCadastroCliente.textContent = resumo;
-                            resumoLinhasCadastroCliente.classList.remove('hidden');
-                        }
-
-                        areaLoadingCadastroCliente.classList.add('hidden');
-                        areaSucessoCadastroCliente.classList.remove('hidden');
-                        formCadastroCliente.reset();
-                        document.getElementById('nome_arquivo_cadastro_cliente').textContent = 'Nenhum arquivo...';
-
-                        setTimeout(() => {
-                            areaSucessoCadastroCliente.classList.add('hidden');
-                            btnSubmitCadastroCliente.classList.remove('hidden');
-                        }, 5000);
-                    } else {
-                        alert("Ocorreu um erro no servidor. Verifique os dados da planilha.");
-                        window.location.reload();
-                    }
+                    mostrarDecisao(await response.json());
                 } catch (error) {
+                    mostrarErro('A conexao caiu durante a validacao. Nada foi cadastrado no IXC. Envie a planilha de novo.');
+                } finally {
                     pararAcompanhamento();
-                    alert("Falha na conexão. Tente novamente.");
-                    window.location.reload();
                 }
             });
         }

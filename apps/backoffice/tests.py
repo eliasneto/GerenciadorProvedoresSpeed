@@ -1260,6 +1260,62 @@ class CadastroClienteIXCTests(SimpleTestCase):
         self.assertEqual(set(erros.keys()), {1})
 
 
+class ConsultaIndisponivelCadastroClienteTests(SimpleTestCase):
+    """RN-075: IXC sem resposta nunca e lido como 'cliente nao existe'."""
+
+    LINHA = {
+        "Razao_Social": "A", "CNPJ_CPF": "11.222.333/0001-81", "Cidade_ID_IXC": 887, "Email": "a@b.com",
+        "Telefone": "85999999999", "Tipo_Cliente_ID": 9, "Tipo_Assinante_ID": 3, "Filial_ID": 12,
+        "Confirmar_Cadastro": "SIM",
+    }
+
+    def setUp(self):
+        patcher = patch("apps.integracoes.ixc.services.cadastrar_cliente_ixc.IXCClient")
+        self.ixc = patcher.start().return_value
+        self.addCleanup(patcher.stop)
+
+    def test_resposta_vazia_do_ixc_significa_que_nao_existe(self):
+        self.ixc.listar.return_value = (200, {"page": "1", "total": 0})
+        self.assertIsNone(verificar_duplicidade_ixc("A", "11222333000181"))
+
+    def test_falhas_do_ixc_interrompem_a_verificacao(self):
+        falhas = [(408, {"type": "error", "message": "Timeout"}), (500, {}), (200, {"raw": "<html>"}),
+                  (200, {"type": "error", "message": "x"}), (200, [])]
+        for falha in falhas:
+            with self.subTest(falha=falha):
+                self.ixc.listar.return_value = falha
+                with self.assertRaises(IXCConsultaIndisponivelError):
+                    verificar_duplicidade_ixc("A", "11222333000181")
+
+    def _listar(self, endpoint, payload):
+        if endpoint == "cidade":
+            return 200, {"total": 1, "registros": [{"id": "887", "uf": "14"}]}
+        return self.resposta_cliente.pop(0) if len(self.resposta_cliente) > 1 else self.resposta_cliente[0]
+
+    def test_envio_nao_cria_quando_a_duplicidade_nao_pode_ser_verificada(self):
+        self.resposta_cliente = [(503, {"message": "Falha de conexao"})]
+        self.ixc.listar.side_effect = self._listar
+        criado, mensagem, _ = executar_cadastro_cliente_ixc(self.LINHA)
+
+        self.assertFalse(criado)
+        self.assertIn("evitar duplicidade", mensagem)
+        self.ixc.escrever.assert_not_called()
+
+    def test_falha_depois_de_criar_nao_esconde_o_sucesso_nem_a_duvida(self):
+        self.ixc.listar.side_effect = self._listar
+        for resposta, criado_esperado, trecho in (
+            ((200, {"type": "success"}), True, "cadastrado com sucesso"),
+            ((408, {"type": "error", "message": "Timeout"}), False, "confira no IXC"),
+        ):
+            with self.subTest(resposta=resposta):
+                self.resposta_cliente = [(200, {"total": 0})]
+                self.ixc.escrever.side_effect = lambda *a: (
+                    setattr(self, "resposta_cliente", [(503, {})]), resposta)[1]
+                criado, mensagem, _ = executar_cadastro_cliente_ixc(self.LINHA)
+                self.assertEqual(criado, criado_esperado)
+                self.assertIn(trecho, mensagem)
+
+
 class SessaoPainelIXCTests(SimpleTestCase):
     @patch("scripts.integracoes.ixc_ticket_arquivo_service.requests.Session")
     @patch("scripts.integracoes.ixc_ticket_arquivo_service.IXCClient")
@@ -1964,146 +2020,358 @@ class LeituraPlanilhaCadastroClienteIXCTests(SimpleTestCase):
             with self.assertRaises(PlanilhaCadastroClienteForaDoLimiteError):
                 ler_planilha_cadastro_clientes_ixc(arquivo)
 
-    @patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None)
-    @patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=lambda *args, **kwargs: [])
-    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
-    @patch("apps.backoffice.services.adicionar_itens_auditoria")
-    @patch("apps.backoffice.services.registrar_auditoria_integracao")
-    def test_cnpj_duplicado_marca_as_linhas_certas_com_linha_vazia_no_meio(self, *_mocks):
-        from apps.backoffice.services import processar_cadastro_clientes_ixc
 
-        arquivo = _xlsx_cadastro_cliente(
-            [
-                ["CLIENTE A", "11.111.111/0001-11", "", "SIM"],
-                [None, None, None, None],
-                ["CLIENTE B", "22.222.222/0001-22", "", "SIM"],
-                ["CLIENTE C", "11.111.111/0001-11", "", "SIM"],
-            ]
-        )
-        output, filename, resumo = processar_cadastro_clientes_ixc(arquivo, Mock(is_authenticated=False))
-
-        relatorio = pd.read_excel(output)
-        self.assertEqual(filename, "Validacao_Cadastro_Clientes_IXC.xlsx")
-        self.assertEqual(list(relatorio["Status_Validacao"].str.startswith("ERRO")), [True, False, True])
-        self.assertIn("linha(s) 5", relatorio.loc[0, "Erros_Validacao"])  # numero real da linha de C
-        self.assertIn("linha(s) 2", relatorio.loc[2, "Erros_Validacao"])
-        self.assertEqual(resumo, {"linhas_no_arquivo": 4, "linhas_com_cliente": 3})
+_COLUNAS_CLIENTE = [
+    "Razao_Social", "CNPJ_CPF", "CEP", "Endereco", "Numero", "Bairro", "Cidade_ID_IXC", "Email", "Telefone",
+    "Tipo_Cliente_ID", "Tipo_Assinante_ID", "Filial_ID", "Confirmar_Cadastro",
+]
+_CNPJS = ["11.222.333/0001-81", "11.444.777/0001-61", "04.913.711/0033-95", "04.913.711/0069-04"]
 
 
-class ProgressoCadastroClienteIXCTests(TestCase):
-    """Tela de Clientes IXC acompanha a execucao: fase, linha, cliente e contadores."""
+def _linha_cliente(razao, cnpj, **alteracoes):
+    linha = dict(zip(_COLUNAS_CLIENTE, [
+        razao, cnpj, "60000-000", "RUA A", "100", "CENTRO", 887, "a@exemplo.com", "85999999999", 9, 3, 12, "SIM",
+    ]))
+    return {**linha, **alteracoes}
 
-    def _planilha(self):
-        return _xlsx_cadastro_cliente(
-            [
-                ["CLIENTE A", "11.111.111/0001-11", "", "SIM"],
-                ["CLIENTE B", "22.222.222/0001-22", "", "SIM"],
-            ],
-            linhas_sem_cliente_no_fim=5,
-        )
 
-    def _progresso_atual(self, execucao_id):
-        from apps.backoffice.services import obter_progresso_cadastro_clientes_ixc
+def _upload(linhas, nome="clientes.xlsx"):
+    from django.core.files.uploadedfile import SimpleUploadedFile
 
-        return obter_progresso_cadastro_clientes_ixc(execucao_id)
+    buffer = BytesIO()
+    pd.DataFrame(linhas).to_excel(buffer, index=False)
+    return SimpleUploadedFile(nome, buffer.getvalue())
 
-    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
-    def test_validacao_grava_linha_e_cliente_e_termina_recusada(self, _opcoes):
-        from apps.backoffice.services import processar_cadastro_clientes_ixc
 
-        vistos = []
+class FluxoCadastroClienteIXCTests(TestCase):
+    """RN-074: validar, perguntar e so entao cadastrar as linhas prontas. IXC sempre simulado."""
 
-        def validar(linha, *args, **kwargs):
-            vistos.append(self._progresso_atual("exec-validacao"))
-            return ["Email e obrigatorio."] if linha["Razao_Social"] == "CLIENTE B" else []
+    def setUp(self):
+        from django.contrib.auth import get_user_model
 
-        with patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=validar), \
-                patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None):
-            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-validacao")
+        self.usuario = get_user_model().objects.create_superuser("operador", "o@exemplo.com", "x")
+        self.client.force_login(self.usuario)
+        self.existentes_ixc = {}  # razao social -> id
+        self.eventos = []
+        base = "apps.backoffice.services."
+        self.cadastrar = self._patch(base + "executar_cadastro_cliente_ixc", side_effect=self._cadastrar)
+        self._patch(base + "buscar_opcoes_ixc", return_value=[("9", "Orgaos"), ("12", "Filial")])
+        self._patch(base + "resolver_cidade_ixc", side_effect=lambda c: (
+            ("887", "CE", None) if c == "887" else ("", "", f"Cidade_ID_IXC {c} nao encontrada no IXC.")))
+        self._patch(base + "verificar_duplicidade_ixc", side_effect=self._duplicidade)
 
-        self.assertEqual([v["status"] for v in vistos], ["em_andamento", "em_andamento"])
-        self.assertEqual([v["fase"] for v in vistos], ["validacao", "validacao"])
-        self.assertEqual([(v["posicao"], v["linha_atual"], v["razao_social"]) for v in vistos],
-                         [(1, 2, "CLIENTE A"), (2, 3, "CLIENTE B")])
-        self.assertEqual(vistos[1]["ok"], 1)  # contador ja inclui o cliente A
-        self.assertEqual(vistos[0]["total"], 2)
-        self.assertEqual(vistos[0]["linhas_no_arquivo"], 7)
-        self.assertEqual(self._progresso_atual("exec-validacao"), {"status": "recusado", "total": 2, "ok": 1, "erros": 1})
+    def _patch(self, alvo, **kwargs):
+        patcher = patch(alvo, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
 
-    @patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None)
-    @patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=lambda *a, **k: [])
-    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
-    def test_envio_grava_fase_envio_e_termina_concluido(self, *_mocks):
-        from apps.backoffice.services import processar_cadastro_clientes_ixc
+    def _duplicidade(self, razao, documento):
+        id_ = self.existentes_ixc.get(razao)
+        return (f"Cliente ja existente no IXC (ID {id_}).", id_) if id_ else None
 
-        vistos = []
+    def _cadastrar(self, linha, usuario_sistema=None):
+        self.eventos.append(self._progresso())
+        return True, "Cliente cadastrado com sucesso.", "5001"
 
-        def cadastrar(linha, usuario_sistema=None):
-            vistos.append(self._progresso_atual("exec-envio"))
-            return True, "Cliente cadastrado.", "123"
+    def _validar(self, linhas, execucao_id="exec-1"):
+        self.execucao_id = execucao_id
+        arquivo = linhas if hasattr(linhas, "read") else _upload(linhas)
+        return self.client.post("/backoffice/clientes/cadastro-ixc/", {
+            "arquivo_cadastro_cliente_ixc": arquivo, "execucao_id": execucao_id})
 
-        with patch("apps.backoffice.services.executar_cadastro_cliente_ixc", side_effect=cadastrar):
-            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-envio")
+    def _decidir(self, decisao, execucao_id="exec-1"):
+        return self.client.post("/backoffice/clientes/cadastro-ixc/decisao/", {
+            "decisao": decisao, "execucao_id": execucao_id})
 
-        self.assertEqual([(v["fase"], v["posicao"], v["ok"]) for v in vistos], [("envio", 1, 0), ("envio", 2, 1)])
-        self.assertEqual(self._progresso_atual("exec-envio"), {"status": "concluido", "total": 2, "ok": 2, "erros": 0})
+    def _progresso(self):
+        return self.client.get("/backoffice/clientes/cadastro-ixc/progresso/", {"execucao_id": self.execucao_id}).json()
 
-    def test_execucao_desconhecida_ou_vazia_nao_encontrada(self):
-        self.assertEqual(self._progresso_atual(""), {"status": "nao_encontrado"})
-        self.assertEqual(self._progresso_atual("nao-existe"), {"status": "nao_encontrado"})
+    def _planilha(self, resposta):
+        self.assertEqual(resposta.status_code, 200)
+        return pd.read_excel(BytesIO(resposta.content), dtype=str).fillna("")
 
-    @patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None)
-    @patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=lambda *a, **k: [])
-    @patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[])
-    def test_sem_execucao_id_nao_grava_progresso(self, *_mocks):
-        from apps.backoffice.services import processar_cadastro_clientes_ixc
+    def _linhas_mistas(self):
+        self.existentes_ixc = {"EXISTE": "2962"}
+        return [
+            _linha_cliente("PRONTO A", _CNPJS[0]),
+            _linha_cliente("SEM ASSINANTE", _CNPJS[1], Tipo_Assinante_ID=None),
+            _linha_cliente("EXISTE", _CNPJS[2]),
+            _linha_cliente("PRONTO B", _CNPJS[3]),
+        ]
+
+    def test_validacao_nao_cria_e_conta_cada_situacao(self):
+        resposta = self._validar(self._linhas_mistas()).json()
+
+        self.cadastrar.assert_not_called()
+        esperado = {"total": 4, "prontos": 2, "erros": 1, "ja_existentes": 1, "ja_cadastrados": 0, "cadastrados": 0}
+        self.assertEqual(resposta, {"status": "aguardando_decisao", **esperado})
+        self.assertEqual(self._progresso(), {"status": "aguardando_decisao", **esperado})
+
+    def test_autorizado_cria_so_as_prontas_e_devolve_planilha_unica(self):
+        self._validar(self._linhas_mistas())
+        planilha = self._planilha(self._decidir("cadastrar"))
+
+        self.assertEqual([c.args[0]["Razao_Social"] for c in self.cadastrar.call_args_list], ["PRONTO A", "PRONTO B"])
+        self.assertEqual(list(planilha["Status_Cadastro"]),
+                         ["CADASTRADO", "ERRO: CORRIGIR", "JÁ EXISTE NO IXC", "CADASTRADO"])
+        self.assertEqual(list(planilha["ID_IXC"]), ["5001", "", "2962", "5001"])
+        self.assertIn("Tipo_Assinante_ID e obrigatorio", planilha["Motivo"][1])
+        self.assertEqual([(e["fase"], e["posicao"], e["total"], e["ok"]) for e in self.eventos],
+                         [("envio", 1, 2, 0), ("envio", 2, 2, 1)])
+        self.assertEqual(self._progresso(), {"status": "concluido", "total": 2, "ok": 2, "erros": 0})
+
+    def test_id_vazio_em_uma_linha_nao_altera_o_id_das_outras(self):
+        self._validar(self._linhas_mistas())
+        self._decidir("cadastrar")
+
+        self.assertEqual(str(self.cadastrar.call_args_list[0].args[0]["Tipo_Assinante_ID"]), "3")  # e nao "3.0" -> 30
+
+    def test_nao_autorizado_nao_cria_e_devolve_a_planilha(self):
+        self._validar(self._linhas_mistas())
+        resposta = self._decidir("nao_cadastrar")
+        planilha = self._planilha(resposta)
+
+        self.cadastrar.assert_not_called()
+        self.assertIn("NAO_CADASTRADOS", resposta["Content-Disposition"])
+        self.assertEqual(list(planilha["Status_Cadastro"]),
+                         ["PRONTO: NÃO CADASTRADO", "ERRO: CORRIGIR", "JÁ EXISTE NO IXC", "PRONTO: NÃO CADASTRADO"])
+        self.assertEqual(self._progresso()["status"], "nao_cadastrado")
+
+    def _celulas(self, resposta):
+        import openpyxl
+
+        aba = openpyxl.load_workbook(BytesIO(resposta.content)).active
+        titulos = {celula.value: celula for celula in aba[1]}
+        return titulos, lambda linha, coluna: aba.cell(linha, titulos[coluna].column)
+
+    def test_planilha_destaca_em_vermelho_so_a_celula_com_problema(self):
+        linhas = self._linhas_mistas()
+        linhas[3]["Numero"] = "12 A"
+        self._validar(linhas)
+        titulos, celula = self._celulas(self._decidir("nao_cadastrar"))
+        vermelho, amarelo = "FFFEE2E2", "FFFEF3C7"
+
+        self.assertEqual(celula(3, "Tipo_Assinante_ID").fill.fgColor.rgb, vermelho)  # vazia: so o fundo
+        self.assertIsNone(celula(3, "Tipo_Assinante_ID").value)
+        self.assertEqual(celula(2, "Tipo_Assinante_ID").value, 3)
+        self.assertNotEqual(celula(2, "Tipo_Assinante_ID").fill.fgColor.rgb, vermelho)
+        self.assertEqual(celula(5, "Numero").value, "12 A")  # mantem o valor informado
+        self.assertEqual(celula(5, "Numero").font.color.rgb, "FFDC2626")
+        self.assertEqual(celula(4, "CNPJ_CPF").fill.fgColor.rgb, amarelo)  # ja existe no IXC
+        self.assertEqual(titulos["Tipo_Assinante_ID"].fill.fgColor.rgb, "FFDC2626")
+        self.assertNotEqual(titulos["Email"].fill.fgColor.rgb, "FFDC2626")
+
+    def test_ixc_sem_resposta_na_duplicidade_vira_erro_e_nao_cadastra(self):
+        with patch("apps.backoffice.services.verificar_duplicidade_ixc",
+                   side_effect=[None, IXCConsultaIndisponivelError("O IXC nao respondeu.")]):
+            resposta = self._validar([_linha_cliente("A", _CNPJS[0]), _linha_cliente("B", _CNPJS[1])]).json()
+        self.assertEqual((resposta["prontos"], resposta["erros"]), (1, 1))
+        planilha = self._planilha(self._decidir("cadastrar"))
+
+        self.assertEqual([c.args[0]["Razao_Social"] for c in self.cadastrar.call_args_list], ["A"])
+        self.assertIn("evitar duplicidade", planilha["Motivo"][1])
+
+    def test_ixc_sem_resposta_na_cidade_tenta_de_novo_na_proxima_linha(self):
+        with patch("apps.backoffice.services.resolver_cidade_ixc",
+                   side_effect=[IXCConsultaIndisponivelError("O IXC nao respondeu."), ("887", "CE", None)]):
+            resposta = self._validar([_linha_cliente("A", _CNPJS[0]), _linha_cliente("B", _CNPJS[1])]).json()
+        self.assertEqual((resposta["prontos"], resposta["erros"]), (1, 1))
+
+    def test_planilha_de_resultado_e_modelo_trazem_a_mesma_ajuda(self):
+        import openpyxl
+
+        def ajuda(resposta):
+            livro = openpyxl.load_workbook(BytesIO(resposta.content))
+            self.assertEqual(livro.sheetnames[1], "Instrucoes_Ajuda")  # os dados ficam na primeira aba
+            return [[c.value for c in linha] for linha in livro["Instrucoes_Ajuda"].iter_rows()]
+
+        self._validar(self._linhas_mistas())
+        resultado = ajuda(self._decidir("nao_cadastrar"))
+        with patch("apps.backoffice.views.buscar_opcoes_ixc", return_value=[("9", "Orgaos"), ("12", "Filial")]):
+            modelo = ajuda(self.client.post("/backoffice/clientes/cadastro-ixc/modelo/"))
+
+        inicio = next(n for n, linha in enumerate(resultado) if linha[0] == "Campo")
+        self.assertEqual(resultado[0][0], "Como corrigir e reenviar esta planilha")
+        self.assertEqual(resultado[inicio:], modelo)
+        campos = [linha[0] for linha in modelo]
+        self.assertIn("Tipo_Assinante_ID", campos)
+        self.assertIn(["9", "Orgaos"], [linha[:2] for linha in modelo])
+
+    def test_ajuda_explica_todas_as_situacoes(self):
+        from apps.backoffice.ajuda_cadastro_cliente_ixc import ORIENTACOES_CORRECAO
+        from apps.backoffice.services import STATUS_PLANILHA
+
+        self.assertLessEqual(set(STATUS_PLANILHA.values()), {titulo for titulo, _ in ORIENTACOES_CORRECAO})
+
+    def test_toda_mensagem_da_validacao_aponta_uma_coluna(self):
+        from apps.backoffice.services import _colunas_com_problema
+        from apps.integracoes.ixc.services.cadastrar_cliente_ixc import validar_linha_pre_envio
+
+        invalida = {
+            "CNPJ_CPF": "11.222.333/0001-99", "Endereco": "A, 1 CENTRO 60000-000", "Numero": "1 B",
+            "Tipo_Cliente_ID": 99, "Tipo_Assinante_ID": 9, "Filial_ID": 99, "Tipo_Localidade": "X",
+            "Tipo_Cliente_Fiscal": "50", "Ativo": "X",
+        }
+        textos_em_ids = {**invalida, "CNPJ_CPF": "123", "Tipo_Cliente_ID": "a", "Tipo_Assinante_ID": "b", "Filial_ID": "c"}
+        for linha in ({}, invalida, textos_em_ids, {"CNPJ_CPF": "111.111.111-11"}):
+            for mensagem in validar_linha_pre_envio(linha, {"9"}, {"12"}):
+                with self.subTest(mensagem=mensagem):
+                    self.assertTrue(_colunas_com_problema(mensagem))
+
+    def test_coluna_obrigatoria_ausente_entra_na_planilha(self):
+        linha = _linha_cliente("A", _CNPJS[0])
+        del linha["Tipo_Assinante_ID"]
+        self._validar([linha])
+        titulos, celula = self._celulas(self._decidir("nao_cadastrar"))
+        self.assertIn("Tipo_Assinante_ID", titulos)
+        self.assertEqual(celula(2, "Tipo_Assinante_ID").fill.fgColor.rgb, "FFFEE2E2")
+
+    def test_decisao_so_vale_uma_vez(self):
+        self._validar(self._linhas_mistas())
+        self._decidir("cadastrar")
+        self.assertEqual(self._decidir("cadastrar").status_code, 409)
+        self.assertEqual(self.cadastrar.call_count, 2)
+
+        self._validar([_linha_cliente("C", _CNPJS[0])], "exec-2")
+        self._decidir("nao_cadastrar", "exec-2")
+        self.assertEqual(self._decidir("cadastrar", "exec-2").status_code, 409)
+        self.assertEqual(self.cadastrar.call_count, 2)
+
+    def test_mesma_execucao_nao_valida_duas_vezes(self):
+        self._validar([_linha_cliente("C", _CNPJS[0])])
+        self.assertEqual(self._validar([_linha_cliente("D", _CNPJS[1])]).status_code, 400)
+
+    def test_reenvio_da_planilha_corrigida_ignora_os_ja_cadastrados(self):
+        self._validar(self._linhas_mistas())
+        devolvida = pd.read_excel(BytesIO(self._decidir("cadastrar").content))
+        devolvida.loc[1, "Tipo_Assinante_ID"] = 4
+        self.cadastrar.reset_mock()
+
+        resposta = self._validar(_upload(devolvida), "exec-2").json()
+        self.assertEqual((resposta["prontos"], resposta["ja_cadastrados"], resposta["ja_existentes"]), (1, 2, 1))
+        planilha = self._planilha(self._decidir("cadastrar", "exec-2"))
+
+        self.assertEqual([c.args[0]["Razao_Social"] for c in self.cadastrar.call_args_list], ["SEM ASSINANTE"])
+        self.assertEqual(list(planilha["Status_Cadastro"]),
+                         ["CADASTRADO", "CADASTRADO", "JÁ EXISTE NO IXC", "CADASTRADO"])
+        self.assertEqual(list(planilha["ID_IXC"]), ["5001", "5001", "2962", "5001"])
+        self.assertEqual(list(planilha.columns).count("Status_Cadastro"), 1)
+
+    def test_cnpj_repetido_barra_todas_as_linhas_e_cita_a_linha_real(self):
+        linhas = [
+            _linha_cliente("A", _CNPJS[0]), dict.fromkeys(_COLUNAS_CLIENTE),
+            _linha_cliente("B", _CNPJS[1]), _linha_cliente("C", _CNPJS[0]),
+        ]
+        self.assertEqual(self._validar(linhas).json()["prontos"], 1)
+        planilha = self._planilha(self._decidir("nao_cadastrar"))
+
+        self.assertIn("linha(s) 5", planilha["Motivo"][0])
+        self.assertIn("linha(s) 2", planilha["Motivo"][2])
+
+    def test_permitir_duplicidade_libera_cnpj_repetido_e_existente(self):
+        self.existentes_ixc = {"A": "2962"}
+        self._validar([_linha_cliente(r, _CNPJS[0], Permitir_Duplicidade="SIM") for r in ("A", "B")])
+        self._decidir("cadastrar")
+        self.assertEqual(self.cadastrar.call_count, 2)
+
+    def test_validacao_cobra_o_que_o_envio_exige(self):
+        self._validar([
+            _linha_cliente("A", _CNPJS[0], Cidade_ID_IXC=1),
+            _linha_cliente("B", "abc"),
+            _linha_cliente("C", _CNPJS[1], Filial_ID="matriz"),
+        ])
+        motivos = self._planilha(self._decidir("nao_cadastrar"))["Motivo"]
+
+        self.assertIn("Cidade_ID_IXC 1 nao encontrada", motivos[0])
+        self.assertIn("CNPJ_CPF 'abc' invalido", motivos[1])
+        self.assertIn("Filial_ID 'matriz' invalido", motivos[2])
+
+    def test_recusa_do_ixc_no_envio_nao_para_as_demais(self):
+        self.cadastrar.side_effect = [
+            (False, "IXC recusou.", ""), RuntimeError("queda"), (False, "Cliente ja existente", "77"),
+            (True, "ok", "5002"),
+        ]
+        self._validar([_linha_cliente(f"C{n}", cnpj) for n, cnpj in enumerate(_CNPJS)])
+        planilha = self._planilha(self._decidir("cadastrar"))
+
+        self.assertEqual(list(planilha["Status_Cadastro"]),
+                         ["ERRO: CORRIGIR", "ERRO: CORRIGIR", "JÁ EXISTE NO IXC", "CADASTRADO"])
+        self.assertEqual(self._progresso(), {"status": "concluido", "total": 4, "ok": 1, "erros": 3})
+
+    def test_interrupcao_no_meio_preserva_o_que_ja_foi_criado(self):
+        self.cadastrar.side_effect = [(True, "ok", "5001"), SystemExit()]  # worker derrubado
+        self._validar([_linha_cliente("A", _CNPJS[0]), _linha_cliente("B", _CNPJS[1])])
+        with self.assertRaises(SystemExit):
+            self._decidir("cadastrar")
+
+        planilha = self._planilha(self.client.get(
+            "/backoffice/clientes/cadastro-ixc/resultado/", {"execucao_id": "exec-1"}))
+        self.assertEqual(list(planilha["Status_Cadastro"]), ["CADASTRADO", "PRONTO: NÃO CADASTRADO"])
+        self.assertIn("interrompido", planilha["Motivo"][1])
+
+    def test_outro_usuario_nao_decide_nem_baixa(self):
+        from django.contrib.auth import get_user_model
+
+        self._validar(self._linhas_mistas())
+        self.client.force_login(get_user_model().objects.create_superuser("outro", "b@exemplo.com", "x"))
+
+        self.assertEqual(self._decidir("cadastrar").status_code, 409)
+        self.assertEqual(self.client.get(
+            "/backoffice/clientes/cadastro-ixc/resultado/", {"execucao_id": "exec-1"}).status_code, 302)
+        self.cadastrar.assert_not_called()
+
+    def test_usuario_sem_permissao_nao_decide(self):
+        from django.contrib.auth import get_user_model
+
+        self._validar(self._linhas_mistas())
+        self.client.force_login(get_user_model().objects.create_user("comum", password="x"))
+        self.assertNotEqual(self._decidir("cadastrar").status_code, 200)
+        self.cadastrar.assert_not_called()
+
+    def test_auditoria_registra_quem_autorizou(self):
         from apps.core.models import IntegrationAudit
 
-        with patch("apps.backoffice.services.executar_cadastro_cliente_ixc", return_value=(True, "ok", "1")):
-            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False))
+        self._validar(self._linhas_mistas())
+        self._decidir("cadastrar")
+        detalhes = IntegrationAudit.objects.get(action="validacao_planilha").detalhes_json
+        self.assertEqual((detalhes["decisao"], detalhes["decidido_por"]), ("cadastrar", "operador"))
+        self.assertTrue(detalhes["decidido_em"])
+        execucao = IntegrationAudit.objects.get(action="execucao_integracao")
+        self.assertEqual((execucao.total_registros, execucao.total_sucessos), (2, 2))
 
-        audit = IntegrationAudit.objects.get(action="importacao_planilha", integration="cadastro_cliente_ixc")
-        self.assertFalse(audit.progresso_atual)
-
-    def test_leitura_informa_linha_lida_e_clientes_encontrados(self):
-        from apps.backoffice.services import processar_cadastro_clientes_ixc
+    def test_leitura_informa_linha_lida(self):
+        from apps.backoffice import services
 
         vistos = []
-
-        def validar(*args, **kwargs):
-            return ["Email e obrigatorio."]  # barra na validacao: nada e enviado
-
-        original = __import__("apps.backoffice.services", fromlist=["x"])._registrar_progresso_cadastro
+        original = services._registrar_progresso_cadastro
 
         def registrar(audit, execucao_id, **progresso):
             vistos.append(progresso)
             original(audit, execucao_id, **progresso)
 
-        with patch("apps.backoffice.services.INTERVALO_PROGRESSO_LEITURA", 2), \
-                patch("apps.backoffice.services._registrar_progresso_cadastro", side_effect=registrar), \
-                patch("apps.backoffice.services.buscar_opcoes_ixc", return_value=[]), \
-                patch("apps.backoffice.services.validar_linha_pre_envio", side_effect=validar), \
-                patch("apps.backoffice.services.verificar_duplicidade_ixc", return_value=None):
-            processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-leitura")
+        arquivo = _xlsx_cadastro_cliente(
+            [["A", _CNPJS[0], "", "SIM"], ["B", _CNPJS[1], "", "SIM"]], linhas_sem_cliente_no_fim=5)
+        with patch.object(services, "INTERVALO_PROGRESSO_LEITURA", 2), \
+                patch.object(services, "_registrar_progresso_cadastro", side_effect=registrar):
+            self._validar(arquivo)
 
         leitura = [v for v in vistos if v["fase"] == "leitura"]
-        self.assertEqual(leitura[0], {"fase": "leitura", "linha_leitura": 0})
-        self.assertEqual([v["linha_leitura"] for v in leitura[1:]], [3, 5, 7])
-        self.assertEqual(leitura[1]["clientes_encontrados"], 2)
-        self.assertEqual(leitura[1]["linhas_estimadas"], 7)
-        carregando = [v for v in vistos if v["fase"] == "carregando"]
-        self.assertEqual(carregando, [{"fase": "carregando", "linhas_no_arquivo": 7, "linhas_com_cliente": 2}])
+        self.assertEqual([v["linha_leitura"] for v in leitura], [0, 3, 5, 7])
+        self.assertEqual((leitura[1]["clientes_encontrados"], leitura[1]["linhas_estimadas"]), (2, 7))
+        validacao = [v for v in vistos if v["fase"] == "validacao"]
+        self.assertEqual([(v["posicao"], v["linha_atual"], v["razao_social"]) for v in validacao],
+                         [(1, 2, "A"), (2, 3, "B")])
 
-    def test_recusa_por_limite_fica_registrada_e_aparece_no_progresso(self):
-        from apps.backoffice.services import (
-            PlanilhaCadastroClienteForaDoLimiteError,
-            processar_cadastro_clientes_ixc,
-        )
-
+    def test_recusa_por_limite_fica_registrada(self):
         with patch("apps.backoffice.services.LIMITE_LINHAS_CADASTRO_CLIENTE_IXC", 1):
-            with self.assertRaises(PlanilhaCadastroClienteForaDoLimiteError):
-                processar_cadastro_clientes_ixc(self._planilha(), Mock(is_authenticated=False), execucao_id="exec-limite")
+            resposta = self._validar(self._linhas_mistas())
 
-        progresso = self._progresso_atual("exec-limite")
-        self.assertEqual(progresso["status"], "recusado_limite")
-        self.assertIn("2 clientes", progresso["mensagem"])
+        self.assertEqual(resposta.status_code, 400)
+        self.assertIn("4 clientes", resposta.json()["erro"])
+        self.assertEqual(self._progresso()["status"], "recusado_limite")
+
+    def test_execucao_desconhecida_ou_vazia(self):
+        self.execucao_id = ""
+        self.assertEqual(self._progresso(), {"status": "nao_encontrado"})
+        self.assertEqual(self._decidir("cadastrar", "nao-existe").status_code, 409)
+        self.assertEqual(self._validar([_linha_cliente("A", _CNPJS[0])], "").status_code, 400)

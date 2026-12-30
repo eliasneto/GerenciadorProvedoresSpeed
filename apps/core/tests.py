@@ -458,3 +458,35 @@ class EmailTrackingTests(TestCase):
     def test_decompor_codigo_rastreio_invalido_devolve_none(self):
         self.assertIsNone(email_tracking.decompor_codigo_rastreio("#123456"))
         self.assertIsNone(email_tracking.decompor_codigo_rastreio("ESC-2026-12345678-RE"))
+
+
+class AcessoNegadoTests(TestCase):
+    """RN-076: sem login vai para o login e volta; logado sem permissao continua no 403."""
+
+    URL = "/ferramentas/importar/"
+    NAVEGADOR = {"HTTP_ACCEPT": "text/html,application/xhtml+xml"}
+
+    def test_sem_login_vai_para_o_login_e_volta_para_a_pagina(self):
+        get_user_model().objects.create_superuser("chefe", "c@exemplo.com", "senha-teste")
+        resposta = self.client.get(self.URL + "?aba=1", **self.NAVEGADOR)
+        self.assertRedirects(resposta, "/login/?next=/ferramentas/importar/%3Faba%3D1")
+
+        resposta = self.client.post(resposta["Location"], {"username": "chefe", "password": "senha-teste"})
+        self.assertRedirects(resposta, self.URL + "?aba=1", fetch_redirect_response=False)
+
+    def test_logado_sem_permissao_continua_recebendo_403(self):
+        self.client.force_login(get_user_model().objects.create_user("comum", password="x"))
+        self.assertEqual(self.client.get(self.URL, **self.NAVEGADOR).status_code, 403)
+
+    def test_formulario_volta_para_a_tela_de_origem_e_ignora_site_externo(self):
+        url = "/backoffice/clientes/cadastro-ixc/modelo/"
+        resposta = self.client.post(url, HTTP_REFERER="http://testserver/ferramentas/importar/", **self.NAVEGADOR)
+        self.assertIn("next=http%3A//testserver/ferramentas/importar/", resposta["Location"])
+        resposta = self.client.post(url, HTTP_REFERER="http://site-externo.com/x", **self.NAVEGADOR)
+        self.assertEqual(resposta["Location"], "/login/")
+
+    def test_chamada_da_tela_recebe_aviso_em_json(self):
+        resposta = self.client.post(
+            "/backoffice/clientes/cadastro-ixc/decisao/", HTTP_X_REQUESTED_WITH="XMLHttpRequest")
+        self.assertEqual(resposta.status_code, 403)
+        self.assertIn("sessao expirou", resposta.json()["erro"])
